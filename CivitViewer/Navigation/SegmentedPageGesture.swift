@@ -174,7 +174,11 @@ final class SegmentedPageMotion {
 
     private func animateSettlement(to position: Double?, revision: Int) {
         guard isCurrent(revision) else { return }
-        withAnimation(.timingCurve(0.22, 0.8, 0.32, 1, duration: 0.26), completionCriteria: .removed) {
+        // A tap travels a full pane. A released drag only settles its remaining
+        // distance, with a short floor so a small rebound stays visible.
+        let distance = abs((position ?? 0) - (self.position ?? 0))
+        let duration = min(0.26, max(0.14, 0.26 * distance))
+        withAnimation(.timingCurve(0.22, 0.8, 0.32, 1, duration: duration), completionCriteria: .removed) {
             self.position = position
         } completion: { [weak self] in self?.finish(revision: revision) }
     }

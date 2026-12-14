@@ -175,7 +175,8 @@ final class FeedStore: ObservableObject {
     /// Draft-input debounce belongs to the caller, not author/timeline entry.
     func activate(session: any FeedPageReading, filter: FeedFilter, source: FeedSource,
                   blockedTags: Set<String> = [], deduplicateMediaAssets: Bool? = nil,
-                  force: Bool = false, transportPageBudget: Int? = nil) async -> FeedCommit {
+                  force: Bool = false, transportPageBudget: Int? = nil,
+                  requestIsCurrent: @MainActor () -> Bool = { true }) async -> FeedCommit {
         if Task.isCancelled {
             return FeedCommit(status: .cancelled, key: requestKey, revision: generation, state: loadState)
         }
@@ -188,7 +189,9 @@ final class FeedStore: ObservableObject {
             generation += 1; cancelRestart(); cancelPageScan(); loading = false
         }
         if !force, requestKey == targetKey {
-            if loadState == .incomplete { return await next(session: session, transportPageBudget: transportPageBudget) }
+            if loadState == .incomplete {
+                return await next(session: session, transportPageBudget: transportPageBudget, requestIsCurrent: requestIsCurrent)
+            }
             applyPolicies(blockedTags: blockedTags, deduplicateMediaAssets: deduplicateMediaAssets)
             return FeedCommit(status: .unchanged, key: targetKey, revision: generation, state: loadState)
         }
@@ -213,7 +216,7 @@ final class FeedStore: ObservableObject {
               targetKey.identity == session.feedIdentity, !Task.isCancelled else {
             return FeedCommit(status: .superseded, key: targetKey, revision: requestGeneration, state: nil)
         }
-        return await next(session: session, transportPageBudget: transportPageBudget)
+        return await next(session: session, transportPageBudget: transportPageBudget, requestIsCurrent: requestIsCurrent)
     }
 
     @discardableResult
@@ -246,7 +249,8 @@ final class FeedStore: ObservableObject {
     }
 
     @discardableResult
-    func next(session: any FeedPageReading, transportPageBudget: Int? = nil) async -> FeedCommit {
+    func next(session: any FeedPageReading, transportPageBudget: Int? = nil,
+              requestIsCurrent: @MainActor () -> Bool = { true }) async -> FeedCommit {
         if Task.isCancelled {
             return FeedCommit(status: .cancelled, key: requestKey, revision: generation, state: loadState)
         }
@@ -276,14 +280,16 @@ final class FeedStore: ObservableObject {
         activePageLease = lease
         defer { if requestGeneration == generation { loading = false; activePageLease = nil; activePageTask = nil; activeSliceTask = nil } }
         return await withTaskCancellationHandler {
-            await performNext(session: session, key: activeKey, revision: requestGeneration, lease: lease, transportPageBudget: transportPageBudget)
+            await performNext(session: session, key: activeKey, revision: requestGeneration, lease: lease,
+                              transportPageBudget: transportPageBudget, requestIsCurrent: requestIsCurrent)
         } onCancel: {
             lease.cancel()
         }
     }
 
     private func performNext(session: any FeedPageReading, key activeKey: FeedStoreRequestKey,
-                             revision requestGeneration: Int, lease: FeedCancellationLease, transportPageBudget: Int?) async -> FeedCommit {
+                             revision requestGeneration: Int, lease: FeedCancellationLease, transportPageBudget: Int?,
+                             requestIsCurrent: @MainActor () -> Bool) async -> FeedCommit {
         func stopped() -> FeedCommit? {
             if Task.isCancelled {
                 if requestGeneration == generation, activeKey == requestKey {
@@ -302,6 +308,10 @@ final class FeedStore: ObservableObject {
                 loading = false; generation += 1; loadState = .incomplete; continuationState = .ready
                 cancelPageScan()
                 return FeedCommit(status: .superseded, key: activeKey, revision: generation, state: nil)
+            }
+            guard requestIsCurrent() else {
+                loadState = .incomplete; continuationState = reachedEnd ? .ended : .ready
+                return FeedCommit(status: .superseded, key: activeKey, revision: requestGeneration, state: nil)
             }
             return nil
         }
@@ -626,6 +636,17 @@ final class FeedStore: ObservableObject {
         guard let key = commit.key, key == requestKey, key.identity == identity,
               commit.revision == generation else { return false }
         return commit.status == .committed || commit.status == .unchanged
+    }
+
+    func discardRetainedFollowingWork(_ id: Int) {
+        guard source == .following, accumulator.discardSourceItem(id) else { return }
+        if items != accumulator.items { items = accumulator.items }
+        if hiddenByTags != accumulator.blockedCount { hiddenByTags = accumulator.blockedCount }
+        if unverifiedTags != accumulator.unverifiedCount { unverifiedTags = accumulator.unverifiedCount }
+        if hiddenByAuthors != accumulator.blockedAuthorCount { hiddenByAuthors = accumulator.blockedAuthorCount }
+        if duplicatesDiscarded != accumulator.duplicateCount { duplicatesDiscarded = accumulator.duplicateCount }
+        if hiddenByDuration != accumulator.hiddenByDuration { hiddenByDuration = accumulator.hiddenByDuration }
+        if unverifiedDuration != accumulator.unverifiedDuration { unverifiedDuration = accumulator.unverifiedDuration }
     }
 
     func reconcileFollowing(_ ids: Set<Int>, current: Int?) {

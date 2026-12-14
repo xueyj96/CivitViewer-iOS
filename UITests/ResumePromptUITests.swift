@@ -3209,6 +3209,30 @@ final class ResumePromptUITests: XCTestCase {
         XCTAssertTrue(player.waitForValueToContain("source=offline", timeout: 8), player.valueDescription)
     }
 
+    func testScrollingCancelsPendingCollectionOpen() {
+        app = XCUIApplication()
+        app.launchArguments = ["--qa-collection-paging", "--qa-height-audit", "--qa-collection-corners162",
+                               "--qa-collection-open-file-wait", "-autoplay", "NO", "-muted", "YES"]
+        XCUIDevice.shared.orientation = .portrait
+        app.launch()
+        mainTabButton("收藏").tap()
+        let header = app.descendants(matching: .any)["collections.top-bar"]
+        XCTAssertTrue(header.waitForExistence(timeout: 8))
+        header.otherElements["collection.media-kind"].buttons["视频"].tap()
+        let ready = visualButton("media.grid.cell.28037102")
+        XCTAssertTrue(ready.waitForExistence(timeout: 5))
+        ready.tap()
+        let pending = app.staticTexts["collection.open-file.state"]
+        XCTAssertTrue(pending.waitForValueToContain("entered=1;completed=0", timeout: 5))
+        let window = app.windows.firstMatch
+        window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.63))
+            .press(forDuration: 0.05, thenDragTo: window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.34)))
+        app.buttons["collection.open-file.release"].tap()
+        XCTAssertTrue(pending.waitForValueToContain("entered=1;completed=1", timeout: 5))
+        XCTAssertFalse(app.descendants(matching: .any)["media.qa.player"].waitForExistence(timeout: 1))
+        XCTAssertTrue(header.isHittable)
+    }
+
     func testCenterSegmentsAndAuthorEdgeReturn162() {
         visualLaunch(width: 0, large: false, landscape: false,
                      extra: ["--qa-segment-edge", "--qa-page-return", "-autoplay", "NO"])
@@ -5077,6 +5101,35 @@ final class ResumePromptUITests: XCTestCase {
         XCTAssertTrue(targetBack.isHittable && downloads.isHittable)
     }
 
+    func testTimelineAuthorReusesRenderedMedia() throws {
+        visualLaunch(width: 0, large: false, landscape: false,
+                     extra: ["--qa-page-return", "--qa-header-motion", "--qa-drag-performance167",
+                             "-autoplay", "NO", "-muted", "YES"])
+        let header = app.otherElements["creator.top-bar"]
+        let locks = app.staticTexts["page.interaction-lock"]
+        let cadence = app.staticTexts["performance.cadence172"]
+        var accumulated = 0.0
+        for index in 1...4 {
+            let author = visualButton("media.author.28037100")
+            XCTAssertTrue(author.waitForExistence(timeout: 5))
+            author.tap()
+            waitUntil("Author page is ready to return") {
+                header.buttons["navigation.back"].isHittable && locks.valueDescription.contains("locks=0")
+            }
+            let sample = try JSONSerialization.jsonObject(with: Data(cadence.valueDescription.utf8)) as? [String: Any]
+            let costs = try XCTUnwrap(sample?["cost174"] as? [String: Any])
+            let totals = try XCTUnwrap(costs["totals"] as? [String: [Double]])
+            let frames = try XCTUnwrap(totals["pageCapture.frame"])
+            print("AUTHOR200 index=\(index) captureMs=\(frames[1] - accumulated) fast=\(totals["pageCapture.renderedBody"]?.first ?? 0)")
+            accumulated = frames[1]
+            XCTAssertEqual(totals["pageCapture.renderedBody"]?.first, Double(index))
+            header.buttons["navigation.back"].tap()
+            waitUntil("Return to the same image") {
+                !header.exists && author.isHittable && locks.valueDescription.contains("locks=0")
+            }
+        }
+    }
+
     func testAuthorDragAndButtonReturnHandoff164() {
         visualLaunch(width: 0, large: false, landscape: false,
                      extra: ["--qa-page-return", "--qa-header-motion", "-autoplay", "NO", "-muted", "YES"])
@@ -5183,7 +5236,9 @@ final class ResumePromptUITests: XCTestCase {
         XCTAssertGreaterThan(rendered["peak"] ?? 0, 8, "The rendered source copy must follow before release")
         XCTAssertGreaterThan(rendered["settleFrames"] ?? 0, 1, "Release must render intermediate positions")
         XCTAssertGreaterThan(rendered["settleTravel"] ?? 0, 5)
-        XCTAssertGreaterThan(rendered["blocked"] ?? 0, 0)
+        XCTAssertEqual(rendered["blocked"], 0, "Settling must not block the whole window")
+        XCTAssertGreaterThan(rendered["protectedBody"] ?? 0, 0, "A visible outgoing strip must not forward touches to another work")
+        XCTAssertEqual(rendered["blockedBar"], 0, "Departing media never covers bar input")
         XCTAssertEqual(heightDeck().frame.minX, initialX, accuracy: 1, "Only the visual body copy moves; the player and fixed bars keep their geometry")
         waitUntil("A short drag must settle back on the same timeline") {
             source.buttons["推荐"].isSelected && abs(self.heightDeck().frame.minX - initialX) < 1
@@ -5268,6 +5323,22 @@ final class ResumePromptUITests: XCTestCase {
         let original = try XCTUnwrap(floating45MeanRGB(captureChromePixels(named: "timeline-cover-handoff-original-ready"), in: center))
         XCTAssertGreaterThan(original[2], original[0] + 120, "The loaded blue original should replace the purple cover. RGB \(original)")
         print("TIMELINE_COVER_HANDOFF held=\(pending) next=\(advanced) original=\(original)")
+    }
+
+    func testTimelineFooterRespondsBeforePreviewIsRemoved() {
+        visualLaunch(width: 0, large: false, landscape: false,
+                     extra: ["--qa-hold-timeline-reveal", "--qa-pager-touch-trace",
+                             "--qa-header-motion", "-muted", "YES", "-autoplay", "NO"])
+        app.otherElements["timeline.media-kind"].buttons["视频"].tap()
+        let motion = app.staticTexts["timeline.page-motion.qa"]
+        XCTAssertTrue(motion.waitForValueToContain("phase=awaiting-reveal", timeout: 5))
+        XCTAssertTrue(app.staticTexts["page.interaction-lock"].valueDescription.contains("locks=0"))
+        mainTabButton("搜索").tap()
+        let search = app.textFields["search-title-input"]
+        XCTAssertTrue(search.waitForExistence(timeout: 4))
+        XCTAssertTrue(search.isHittable)
+        XCTAssertTrue(motion.waitForNonExistence(timeout: 2), "Switching tabs retires the held timeline preview")
+        XCTAssertTrue(app.staticTexts["page.interaction-lock"].waitForValueToContain("locks=0", timeout: 3))
     }
 
     func testTimelineMissingSettlementReleasesInputForNextSwitch() {

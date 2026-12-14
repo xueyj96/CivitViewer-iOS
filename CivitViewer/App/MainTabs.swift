@@ -301,8 +301,7 @@ struct MainTabs<Timeline: View, Authors: View, Search: View, Collections: View>:
                 Image(systemName: destination.2)
                     .font(.system(size: 13, weight: .medium))
                     .frame(height: 14)
-                Text(destination.1)
-                    .font(AppTypography.tabLabel.weight(selected ? .semibold : .regular))
+                RootTabLabel(title: destination.1, tab: destination.0, selected: selected)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .padding(.horizontal, 4)
@@ -422,6 +421,26 @@ private struct TimelineTabButtonStyle: PrimitiveButtonStyle {
                     .accessibilityHidden(true)
             }
             .accessibilityAction { configuration.trigger() }
+    }
+}
+
+/// Keep the label width stable. Selection emphasis follows the same visual
+/// progress as its tint, while the button's accessibility trait follows commit.
+private struct RootTabLabel: View {
+    let title: String
+    let tab: Int
+    let selected: Bool
+    @Environment(\.rootFooterMotion) private var motion
+
+    var body: some View {
+        let emphasis = motion?.blend.map { blend in
+            (blend.sourceTab == tab ? 1 - blend.progress : 0)
+                + (blend.targetTab == tab ? blend.progress : 0)
+        } ?? (selected ? 1.0 : 0.0)
+        ZStack {
+            Text(title).font(AppTypography.tabLabel).opacity(1 - emphasis)
+            Text(title).font(AppTypography.tabLabel.weight(.semibold)).opacity(emphasis)
+        }
     }
 }
 

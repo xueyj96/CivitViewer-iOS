@@ -137,6 +137,7 @@ import UIKit
     private let observer = UITapGestureRecognizer()
     private var controls: [Control] = []
     var onNewTouch: (() -> Void)?
+    var coversDepartingBody: ((CGPoint) -> Bool)?
     var controlsAreCurrent: (() -> Bool)?
 
     func install(in window: UIWindow) {
@@ -191,6 +192,7 @@ import UIKit
 
     func remove() {
         onNewTouch = nil
+        coversDepartingBody = nil
         controlsAreCurrent = nil
         releaseControls()
         observer.view?.removeGestureRecognizer(observer)
@@ -227,6 +229,7 @@ import UIKit
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard let event, event.type == .touches, let window else { return nil }
+        if coversDepartingBody?(point) == true { return self }
         for control in controls where control.frame.contains(point) {
             guard let drawable = control.drawable, drawable.baseVisible, let host = drawable.view,
                   host.window === window, host.bounds.size == control.frame.size else { continue }

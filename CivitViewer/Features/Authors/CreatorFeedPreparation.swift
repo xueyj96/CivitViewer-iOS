@@ -56,6 +56,9 @@ import Observation
 
 extension CreatorRoute {
     @MainActor func preparing(session: SiteSession, blockedTags: Set<String>) -> CreatorRoute {
+        guard !AuthorBlocklist.shared.contains(id: creator.id) else {
+            return CreatorRoute(creator: creator, kind: kind)
+        }
         if let prepared = preparation as? CreatorFeedPreparation,
            prepared.matches(session: session, creator: creator, kind: kind) { return self }
         return CreatorRoute(creator: creator, kind: kind,

@@ -14,7 +14,10 @@ import Combine
     private let dismissals: TimelineCheckpointDismissals
     @Published private(set) var filter: FeedFilter
     @Published var focused: Int? {
-        didSet { if focused != returnedToTopID { returnedToTopID = nil } }
+        didSet {
+            if focused != returnedToTopID { returnedToTopID = nil }
+            if let retainedUnfollowedFocus, focused != retainedUnfollowedFocus { releaseRetainedFollowingWork() }
+        }
     }
     @Published private(set) var focusRequest = 0
     @Published private(set) var queueRevision = 0
@@ -37,6 +40,8 @@ import Combine
     private var fillMinimumUpcoming = 0
     private var completedSourceWarmKey: FeedStoreRequestKey?
     private var completedAdjacentWarmKey: FeedStoreRequestKey?
+    private var followingMembership: Set<Int>?
+    private var retainedUnfollowedFocus: Int?
 
     init(followed: Bool, filter: FeedFilter? = nil, feed: FeedStore? = nil,
          history: BrowsingHistory? = nil, authors: AuthorBlocklist? = nil,
@@ -86,6 +91,7 @@ import Combine
         guard self.ownerID != ownerID else { return }
         completedSourceWarmKey = nil; completedAdjacentWarmKey = nil
         self.ownerID = ownerID; adjacentFeed.clear(); adjacentFocus = nil
+        followingMembership = nil; retainedUnfollowedFocus = nil
         restartAction?.cancel(); invalidateOperation()
         restoreState = .browsing; pagingMode = .automatic; clearMessage(); focused = nil; feed.clear()
     }
@@ -94,17 +100,21 @@ import Combine
         visible = value
         if !value {
             restartAction?.cancel(); invalidateOperation(); feed.invalidatePendingRequests()
+            releaseRetainedFollowingWork()
             if restoreState.isBusy { restoreState = .browsing }
             if notice?.isError == false { clearMessage() }
         }
     }
-    func selectFilter(_ value: FeedFilter) {
+    func selectFilter(_ value: FeedFilter, session: (any TimelineReading)? = nil) {
         guard value != filter else { return }
+        if let session { reconcileFollowingMembership(session: session) }
         let prepared = adjacentFeed.requestKey.flatMap { key -> (FeedStoreRequestKey, Int?)? in
             guard key.filter == value, key.source == source, key.identity == feed.requestKey?.identity else { return nil }
             return (key, adjacentFocus)
         }
         let oldQueue = feed.timelineQueueForHandoff(), oldFocus = focused
+        let retiredID = retainedUnfollowedFocus
+        retainedUnfollowedFocus = nil
         completedSourceWarmKey = nil; completedAdjacentWarmKey = nil
         restartAction?.cancel(); invalidateOperation(); filter = value
         restoreState = .browsing; pagingMode = .automatic; clearMessage(); focused = nil
@@ -114,6 +124,12 @@ import Combine
         if let oldQueue, oldQueue.key.filter.effectiveKind != value.effectiveKind {
             adjacentFeed.adopt(oldQueue, blockedTags: blockedTags)
             adjacentFocus = oldFocus
+            // The currently playing work may outlive an unfollow. That exception
+            // ends when this queue becomes a neighbor again.
+            if let retiredID {
+                adjacentFeed.discardRetainedFollowingWork(retiredID)
+                if oldFocus == retiredID { adjacentFocus = nil }
+            }
         } else if prepared == nil { adjacentFeed.clear(); adjacentFocus = nil }
     }
 
@@ -125,27 +141,41 @@ import Combine
             guard !visible else { return }
             bindHistory(ownerID: session.tagLibraryOwnerID)
         }
+        reconcileFollowingMembership(session: session)
+        let membership = followingMembership
         let store = otherKind ? adjacentFeed : feed
         let target = otherKind ? filter.selecting(kind: filter.effectiveKind == .video ? .image : .video) : filter
         let key = FeedStoreRequestKey(identity: session.feedIdentity, filter: target, source: source)
         let completedWarmKey = otherKind ? completedAdjacentWarmKey : completedSourceWarmKey
         if store.requestKey == key, completedWarmKey == key { return }
+        func membershipIsCurrent() -> Bool {
+            !followed || session.followingMemberIDs == membership
+        }
         let commit = await store.activate(session: session, filter: target, source: source,
-                                          blockedTags: blockedTags, transportPageBudget: 1)
-        guard !Task.isCancelled, commit.key == key, store.requestKey == key,
-              commit.status == .committed || commit.status == .unchanged,
+                                          blockedTags: blockedTags, transportPageBudget: 1,
+                                          requestIsCurrent: membershipIsCurrent)
+        guard !Task.isCancelled, commit.key == key, !store.loading,
+              store.accepts(commit, identity: session.feedIdentity), membershipIsCurrent(),
               commit.state != .failed else { return }
         if otherKind { completedAdjacentWarmKey = key } else { completedSourceWarmKey = key }
     }
 
-    func previewItem(otherKind: Bool, identity: String) -> MediaItem? {
+    func previewItem(otherKind: Bool, session: any TimelineReading) -> MediaItem? {
         let store = otherKind ? adjacentFeed : feed
-        guard store.requestKey?.identity == identity else { return nil }
+        guard store.requestKey?.identity == session.feedIdentity else { return nil }
+        let membership = session.followingMemberIDs
+        // A gesture can start before SwiftUI delivers the membership change.
+        guard !followed || followingMembership == membership else { return nil }
+        func eligible(_ item: MediaItem) -> Bool {
+            !followed || item.creatorID.map { membership.contains($0) } == true
+        }
         let id = otherKind ? adjacentFocus : focused
-        return id.flatMap { id in store.items.first(where: { $0.id == id }) } ?? store.items.first
+        return id.flatMap { id in store.items.first(where: { $0.id == id && eligible($0) }) }
+            ?? store.items.first(where: eligible)
     }
     func invalidateSession() {
         completedSourceWarmKey = nil; completedAdjacentWarmKey = nil
+        followingMembership = nil; retainedUnfollowedFocus = nil
         adjacentFeed.clear(); adjacentFocus = nil
         restartAction?.cancel(); invalidateOperation(); restoreState = .browsing; pagingMode = .automatic; clearMessage(); focused = nil; feed.clear()
     }
@@ -170,6 +200,7 @@ import Combine
     func activate(session: any TimelineReading, visible: Bool, blockedTags: Set<String>, force: Bool = false) async {
         guard !Task.isCancelled else { return }
         setVisible(visible); bindHistory(ownerID: session.tagLibraryOwnerID)
+        reconcileFollowingMembership(session: session)
         applyBlockedTags(blockedTags)
         guard visible, !restoreState.isBusy, !followed || session.account != nil else { return }
         let target = FeedStoreRequestKey(identity: session.feedIdentity, filter: filter, source: source)
@@ -188,9 +219,38 @@ import Combine
     }
     func followingChanged(_ ids: Set<Int>, session: any TimelineReading) async {
         guard !Task.isCancelled, followed, ids == session.followingMemberIDs else { return }
-        restartAction?.cancel(); invalidateOperation(); restoreState = .browsing; pagingMode = .automatic; clearMessage()
-        feed.reconcileFollowing(ids, current: focused)
+        reconcileFollowingMembership(session: session)
         if visible { await next(session: session) }
+    }
+    private func reconcileFollowingMembership(session: any TimelineReading) {
+        guard followed else { return }
+        let ids = session.followingMemberIDs
+        let previous = followingMembership
+        followingMembership = ids
+        guard let previous, previous != ids else { return }
+
+        completedSourceWarmKey = nil; completedAdjacentWarmKey = nil
+        restartAction?.cancel(); invalidateOperation(); restoreState = .browsing; pagingMode = .automatic; clearMessage()
+        let playing = visible ? focused : nil
+        retainedUnfollowedFocus = playing.flatMap { id in
+            guard let index = feed.visibleIndex(for: id) else { return nil }
+            let isFollowing = feed.items[index].creatorID.map { ids.contains($0) } == true
+            return isFollowing ? nil : id
+        }
+        feed.reconcileFollowing(ids, current: playing)
+        adjacentFeed.reconcileFollowing(ids, current: nil)
+        if let adjacentFocus, adjacentFeed.visibleIndex(for: adjacentFocus) == nil { self.adjacentFocus = nil }
+        if let focused, feed.visibleIndex(for: focused) == nil { self.focused = feed.items.first?.id }
+    }
+    private func releaseRetainedFollowingWork() {
+        guard let retiredID = retainedUnfollowedFocus else { return }
+        retainedUnfollowedFocus = nil
+        let index = feed.visibleIndex(for: retiredID)
+        feed.discardRetainedFollowingWork(retiredID)
+        if focused == retiredID {
+            let replacementIndex = min(index ?? 0, feed.items.count - 1)
+            focused = feed.items.indices.contains(replacementIndex) ? feed.items[replacementIndex].id : nil
+        }
     }
     func next(session: any TimelineReading) async {
         guard !Task.isCancelled, visible, !restoreState.isBusy, !restoreState.continuationUnavailable else { return }

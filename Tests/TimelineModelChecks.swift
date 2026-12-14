@@ -1068,8 +1068,126 @@ import Foundation
         check(warmModel.feed.items.map(\.id) == [801] && warmModel.focused == 801,
               "Reverse switching retains the previous queue and focus")
         warmModel.invalidateSession()
-        check(warmModel.previewItem(otherKind: true, identity: warmSession.feedIdentity) == nil,
+        check(warmModel.previewItem(otherKind: true, session: warmSession) == nil,
               "Session invalidation drops adjacent account data")
+
+        let followingWarmRoot = workspace.appendingPathComponent("following-adjacent-unfollow", isDirectory: true)
+        let imageFilter = FeedFilter(kind: .image)
+        let videoFilter = imageFilter.selecting(kind: .video)
+        let (followingWarmModel, _, followingWarmSession, _, _) = await modelAndSession(
+            root: followingWarmRoot, owner: 822, followed: true, filter: imageFilter)
+        followingWarmSession.followingMemberIDs = [7, 8]
+        followingWarmSession.fetch = { [unowned followingWarmSession] request in
+            let isVideo = request.filter.kind == .video
+            let type = isVideo ? "video" : "image"
+            let first = isVideo ? 8223 : 8221
+            let removed = followingWarmSession.followingMemberIDs.contains(7) ? [media(first, type: type)] : []
+            return .init(items: removed + [media(first + 1, type: type, creatorID: 8)], metadata: .init(nextCursor: nil))
+        }
+        await followingWarmModel.activate(session: followingWarmSession, visible: true, blockedTags: [])
+        await followingWarmModel.warm(session: followingWarmSession, blockedTags: [], otherKind: true)
+        check(followingWarmModel.previewItem(otherKind: true, session: followingWarmSession)?.id == 8223,
+              "An intact following warm presents its prepared first work")
+        followingWarmSession.followingMemberIDs = [8]
+        check(followingWarmModel.previewItem(otherKind: true, session: followingWarmSession) == nil,
+              "An edge drag before the observation callback cannot preview an old following snapshot")
+        await followingWarmModel.followingChanged([8], session: followingWarmSession)
+        check(followingWarmModel.focused == 8221 && followingWarmModel.feed.items.map(\.id) == [8221, 8222],
+              "The focused unfollowed work can finish playback without removing other followed works")
+        check(followingWarmModel.previewItem(otherKind: true, session: followingWarmSession)?.id == 8224,
+              "The adjacent preview retains a still-followed work and drops the unfollowed author")
+        await followingWarmModel.warm(session: followingWarmSession, blockedTags: [], otherKind: true)
+        let validatedVideoReads = followingWarmSession.pageRequests.filter { $0.filter.kind == .video }.count
+        check(validatedVideoReads == 2, "Following membership change refreshes the adjacent cursor from the head")
+        followingWarmModel.selectFilter(videoFilter, session: followingWarmSession)
+        await followingWarmModel.activate(session: followingWarmSession, visible: true, blockedTags: [])
+        check(followingWarmModel.feed.items.map(\.id) == [8224] && followingWarmModel.focused == 8224 &&
+                followingWarmSession.pageRequests.filter { $0.filter.kind == .video }.count == validatedVideoReads,
+              "The refreshed adjacent queue is reused without another video read or an unfollowed work")
+        followingWarmModel.selectFilter(imageFilter, session: followingWarmSession)
+        check(followingWarmModel.feed.items.map(\.id) == [8222] && followingWarmModel.focused == 8222,
+              "Reverse handoff keeps followed works and drops the exception for work that is no longer playing")
+
+        for leavesLane in [false, true] {
+            let root = workspace.appendingPathComponent("following-focus-exit-\(leavesLane)", isDirectory: true)
+            let (model, _, session, _, _) = await modelAndSession(
+                root: root, owner: leavesLane ? 825 : 826, followed: true, filter: imageFilter)
+            session.followingMemberIDs = [7, 8]
+            session.fetch = { [unowned session] request in
+                if session.followingMemberIDs.contains(7) {
+                    return .init(items: [media(8251), media(8252, creatorID: 8)], metadata: .init(nextCursor: nil))
+                }
+                if request.cursor == nil {
+                    return .init(items: [media(8253, creatorID: 8)], metadata: .init(nextCursor: "member-tail"))
+                }
+                return .init(items: [media(8254, creatorID: 8)], metadata: .init(nextCursor: nil))
+            }
+            await model.activate(session: session, visible: true, blockedTags: [])
+            session.followingMemberIDs = [8]
+            await model.followingChanged([8], session: session)
+            check(model.focused == 8251 && model.feed.items.map(\.id) == [8251, 8252, 8253],
+                  "Unfollowing the current author leaves that work while it is still focused")
+            var queuePublications = 0
+            let observation = model.feed.$items.dropFirst().sink { _ in queuePublications += 1 }
+            if leavesLane {
+                model.setVisible(false)
+                await model.activate(session: session, visible: true, blockedTags: [])
+            } else {
+                model.focused = 8252
+            }
+            check(model.focused == 8252 && model.feed.items.map(\.id) == [8252, 8253] && queuePublications == 1,
+                  "\(leavesLane ? "Switching sources and returning" : "Moving focus") drops the retired work in one queue publication")
+            check(session.pageRequests.map(\.cursor) == [nil, nil],
+                  "Retiring the playing item does not trigger a new head request")
+            observation.cancel()
+            await model.next(session: session)
+            check(session.pageRequests.last?.cursor == "member-tail" && model.feed.items.map(\.id) == [8252, 8253, 8254],
+                  "Retiring the focused work preserves its neighboring results and accepted pagination cursor")
+        }
+
+        let followingRaceRoot = workspace.appendingPathComponent("following-warm-in-flight", isDirectory: true)
+        let (followingRaceModel, _, followingRaceSession, _, _) = await modelAndSession(
+            root: followingRaceRoot, owner: 823, followed: true, filter: imageFilter)
+        followingRaceSession.followingMemberIDs = [7, 8]
+        let staleVideoStarted = TestGate(), staleVideoRelease = TestGate()
+        followingRaceSession.fetch = { [unowned followingRaceSession] request in
+            if request.filter.kind != .video {
+                return .init(items: [media(8232, creatorID: 8)], metadata: .init(nextCursor: nil))
+            }
+            if followingRaceSession.followingMemberIDs.contains(7) {
+                staleVideoStarted.open()
+                await staleVideoRelease.wait()
+                return .init(items: [media(8233, type: "video")], metadata: .init(nextCursor: "retired-cursor"))
+            }
+            return .init(items: [media(8234, type: "video", creatorID: 8)], metadata: .init(nextCursor: nil))
+        }
+        await followingRaceModel.activate(session: followingRaceSession, visible: true, blockedTags: [])
+        let staleVideo = Task { await followingRaceModel.warm(session: followingRaceSession, blockedTags: [], otherKind: true) }
+        await staleVideoStarted.wait()
+        followingRaceSession.followingMemberIDs = [8]
+        // Let the stale response complete before the normal change observer runs.
+        staleVideoRelease.open(); await staleVideo.value
+        followingRaceModel.selectFilter(videoFilter, session: followingRaceSession)
+        await followingRaceModel.activate(session: followingRaceSession, visible: true, blockedTags: [])
+        check(followingRaceModel.feed.items.map(\.id) == [8234] &&
+                followingRaceSession.pageRequests.filter { $0.filter.kind == .video }.map(\.cursor) == [nil, nil],
+              "A late old-membership page cannot supply rows or advance the cursor before the observer runs")
+
+        let sourceWarmRaceRoot = workspace.appendingPathComponent("following-source-warm-in-flight", isDirectory: true)
+        let (sourceWarmRaceModel, _, sourceWarmRaceSession, _, _) = await modelAndSession(
+            root: sourceWarmRaceRoot, owner: 824, followed: true, filter: imageFilter)
+        let staleSourceStarted = TestGate(), staleSourceRelease = TestGate()
+        sourceWarmRaceSession.fetch = { _ in
+            staleSourceStarted.open()
+            await staleSourceRelease.wait()
+            return .init(items: [media(8241)], metadata: .init(nextCursor: nil))
+        }
+        let staleSource = Task { await sourceWarmRaceModel.warm(session: sourceWarmRaceSession, blockedTags: [], otherKind: false) }
+        await staleSourceStarted.wait()
+        sourceWarmRaceSession.followingMemberIDs = []
+        staleSourceRelease.open(); await staleSource.value
+        check(sourceWarmRaceModel.feed.items.isEmpty && !sourceWarmRaceModel.feed.reachedEnd,
+              "An old hidden-lane warm cannot publish rows or an end before watching membership changes")
 
         let handoffRoot = workspace.appendingPathComponent("adjacent-hidden-tail", isDirectory: true)
         let (handoffModel, _, handoffSession, _, _) = await modelAndSession(root: handoffRoot, owner: 802, filter: FeedFilter(kind: .image))

@@ -313,12 +313,12 @@ final class HeaderHandoff {
         let shrinking = destination.frame.height < source.frame.height
         let retirement = changesHeight && shrinking ? 0.15 : 0
         let resizeEnd = changesHeight ? 0.65 : 0
-        let resize = changesHeight ? min(1, max(0, (p - retirement) / (resizeEnd - retirement))) : 1
         let controls = changesHeight ? min(1, max(0, (p - resizeEnd) / (1 - resizeEnd))) : p
         withoutPageAnimation {
-            height = source.frame.height + (destination.frame.height - source.frame.height) * resize
+            height = source.frame.height + (destination.frame.height - source.frame.height) * p
             sourceLowerRowsOpacity = retirement > 0 ? 1 - min(1, p / retirement) : 1 - controls
-            destinationRowOpacity = controls; destinationLowerRowsOpacity = controls
+            destinationRowOpacity = p
+            destinationLowerRowsOpacity = controls
             destinationSurfaceOpacity = p
             phase = p >= 1 ? .finished : (p < resizeEnd ? .resizing : .replacingControls)
         }
@@ -503,7 +503,7 @@ struct HeaderHandoffView: View {
         let destination = handoff.destination
         let firstRow = source.appearance.firstRowHeight
         let destinationRow = destination?.appearance.firstRowHeight ?? firstRow
-        let firstRowAlpha = firstRowOpacities(destination: destination)
+        let firstRowProgress = destination == nil ? 0 : handoff.destinationRowOpacity
 
         ZStack(alignment: .top) {
             // The surface changes size as one shape. The row opacity below
@@ -537,13 +537,13 @@ struct HeaderHandoffView: View {
                         .opacity(handoff.destinationLowerRowsOpacity)
                     rows(destination, image: handoff.destinationControls)
                         .mask(alignment: .top) { Rectangle().frame(height: destinationRow) }
-                        .opacity(firstRowAlpha.destination)
+                        .opacity(firstRowProgress)
                 }
                 rows(source, image: handoff.sourceControls)
                     .mask(alignment: .top) {
                         Rectangle().frame(height: destination == nil ? source.frame.height : firstRow)
                     }
-                    .opacity(firstRowAlpha.source)
+                    .opacity(1 - firstRowProgress)
                 if destination != nil {
                     rows(source, image: handoff.sourceControls)
                         .mask(alignment: .top) { Rectangle().padding(.top, firstRow) }
@@ -580,21 +580,6 @@ struct HeaderHandoffView: View {
         .accessibilityElement(children: .ignore)
         .accessibilityHidden(true)
         .onDisappear { handoff.cancel() }
-    }
-
-    private func firstRowOpacities(destination: HeaderContent?) -> (source: Double, destination: Double) {
-        guard let destination else { return (1, 0) }
-        let p = handoff.destinationRowOpacity
-        let source = handoff.source
-        guard handoff.followsInteractiveProgress, !handoff.isLayoutChange,
-              abs(source.frame.height - destination.frame.height) <= 1,
-              abs(source.appearance.firstRowHeight - destination.appearance.firstRowHeight) <= 1 else {
-            return (1 - p, p)
-        }
-        // Keep equal-sized rows readable during a held page drag: retire the
-        // old controls before revealing the new ones. The same page progress
-        // reverses this exchange; the fixed surface and resize phases are unchanged.
-        return (min(1, max(0, (0.5 - p) * 10)), min(1, max(0, (p - 0.5) * 10)))
     }
 
     private func rows(_ header: HeaderContent, image: UIImage?) -> some View {

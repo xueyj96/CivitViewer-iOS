@@ -8,6 +8,69 @@ struct OfflineRepairAccess: Sendable {
     let permit = OfflineWritePermit()
 }
 
+/// A single worker services explicit item requests before inventory work.
+struct OfflineCollectionSyncQueue {
+    enum Work: Equatable {
+        case inventory(manual: Bool)
+        case item(Int)
+    }
+
+    private var waitingItems: [Int] = []
+    private var inventory: Bool?
+    private(set) var inFlight: Work?
+
+    var targetIDs: Set<Int> {
+        var ids = Set(waitingItems)
+        if case .item(let id) = inFlight { ids.insert(id) }
+        return ids
+    }
+
+    mutating func requestItem(_ id: Int, superseding: Bool = false) {
+        guard !waitingItems.contains(id), superseding || inFlight != .item(id) else { return }
+        waitingItems.append(id)
+    }
+
+    mutating func requestInventory(manual: Bool, reconcile: Bool = false) {
+        if case .inventory(let alreadyManual) = inFlight, !reconcile, !manual || alreadyManual { return }
+        inventory = (inventory ?? false) || manual
+    }
+
+    func hasWork(automatic: Bool) -> Bool {
+        !waitingItems.isEmpty || inventory.map { $0 || automatic } == true
+    }
+
+    mutating func takeNext(automatic: Bool) -> Work? {
+        guard inFlight == nil else { return nil }
+        if !waitingItems.isEmpty {
+            inFlight = .item(waitingItems.removeFirst())
+        } else if let manual = inventory, manual || automatic {
+            inFlight = .inventory(manual: manual)
+            inventory = nil
+        }
+        return inFlight
+    }
+
+    mutating func finish() { inFlight = nil }
+
+    mutating func suspend() {
+        let previous = inFlight
+        finish()
+        switch previous {
+        case .item(let id):
+            waitingItems.removeAll { $0 == id }
+            waitingItems.insert(id, at: 0)
+        case .inventory(let manual):
+            requestInventory(manual: manual)
+        case nil:
+            break
+        }
+    }
+
+    mutating func discardItems(_ ids: Set<Int>) {
+        waitingItems.removeAll { ids.contains($0) }
+    }
+}
+
 /// Durable, account-scoped files. Browsing-cache eviction never touches this directory.
 @MainActor final class OfflineLibrary: ObservableObject {
     private enum Activity {
@@ -26,9 +89,24 @@ struct OfflineRepairAccess: Sendable {
     @Published private(set) var accountID: Int?
     @Published private(set) var bindingID = UUID()
     @Published private(set) var records: [OfflineRecord] = [] {
-        didSet { recordsByID = Dictionary(records.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }) }
+        didSet {
+            recordsByID.removeAll(keepingCapacity: true)
+            recordPositions.removeAll(keepingCapacity: true)
+            for (index, record) in records.enumerated() where recordPositions[record.id] == nil {
+                recordsByID[record.id] = record
+                recordPositions[record.id] = index
+            }
+        }
     }
     private var recordsByID: [Int: OfflineRecord] = [:]
+    private var recordPositions: [Int: Int] = [:]
+    @Published private(set) var collectionRequestIDs = Set<Int>()
+    private var syncQueue = OfflineCollectionSyncQueue() {
+        didSet {
+            let pending = syncQueue.targetIDs
+            if collectionRequestIDs != pending { collectionRequestIDs = pending }
+        }
+    }
     @Published private(set) var diskBytes: Int64 = 0
     @Published private(set) var diskUsageKnown = false
     @Published private(set) var busy = false
@@ -41,7 +119,6 @@ struct OfflineRepairAccess: Sendable {
     @Published private(set) var lastScan: Date?
     @Published private(set) var posterIDs = Set<Int>()
     private var omittedIDs = Set<Int>()
-    private var pendingCollectionDownloadID: Int?
     private var worker: Task<Void, Never>?
     private var generation = 0
     private var bindingIdentity: String?
@@ -51,11 +128,12 @@ struct OfflineRepairAccess: Sendable {
     private var cleaning = false
     private var needsStageRecovery = true
     private var membershipVersions: [Int: Int] = [:]
+    private var stagedBatchMembership: [Int: (folders: Set<Int>, restoreLocalCopy: Bool)] = [:]
+    private var activeTransfer: (id: Int, permit: OfflineWritePermit)?
     private var conditionalRemoval: (ids: Set<Int>, permit: OfflineWritePermit)?
     private var active = true
     private var network = BackgroundNetworkState.offline
     private var networkObservation: AnyCancellable?
-    private var rescanRequested = false
     private var healthy = true
     private var lastPersisted = Date.distantPast
     private var indexBytes: Int64 = 0
@@ -119,7 +197,7 @@ struct OfflineRepairAccess: Sendable {
         } else if case .waitingForNetwork = activity {
             activity = canNetwork ? .normal("网络已恢复") : .waitingForNetwork(networkWaitMessage)
         }
-        if !wasAllowed && canNetwork && active && autoEnabled, let session {
+        if !wasAllowed && canNetwork && active, let session {
             requestSync(session: session)
         }
     }
@@ -141,12 +219,13 @@ struct OfflineRepairAccess: Sendable {
         loading = accountID != nil
         cleaning = false
         membershipVersions = [:]
+        stagedBatchMembership.removeAll()
         conditionalRemoval = nil
         pausedByUser = false
-        rescanRequested = false
+        syncQueue = OfflineCollectionSyncQueue()
         pause(reason: "切换账号")
         pausedTaskID = nil
-        self.accountID = accountID; records = []; omittedIDs = []; pendingCollectionDownloadID = nil; lastScan = nil; diskBytes = 0; indexBytes = 0; directory = nil; healthy = true; lastPersisted = .distantPast
+        self.accountID = accountID; records = []; omittedIDs = []; lastScan = nil; diskBytes = 0; indexBytes = 0; directory = nil; healthy = true; lastPersisted = .distantPast
         diskUsageKnown = false; repairFamilyBytes = [:]; posterIDs = []
         guard let accountID else { status = "登录后可管理当前账号的离线收藏"; return }
         status = "正在读取离线收藏…"
@@ -186,13 +265,14 @@ struct OfflineRepairAccess: Sendable {
         #endif
         active = value
         if !value { pause(reason: "后台已暂停，回到 App 后继续") }
-        else if autoEnabled, let session { requestSync(session: session) }
+        else if let session { requestSync(session: session) }
     }
     func pause(reason: String = "已暂停") {
         pause(with: .normal(reason))
     }
     private func pause(with activity: Activity) {
         if let currentID { pausedTaskID = currentID }
+        syncQueue.suspend()
         generation += 1
         downloadPermit.invalidate()
         downloadPermit = OfflineWritePermit()
@@ -200,8 +280,7 @@ struct OfflineRepairAccess: Sendable {
         if !cleaning { busy = false; self.activity = activity }
     }
     func pauseDownloads() {
-        pendingCollectionDownloadID = nil
-        rescanRequested = false
+        syncQueue = OfflineCollectionSyncQueue()
         pausedByUser = true
         pause()
     }
@@ -209,7 +288,7 @@ struct OfflineRepairAccess: Sendable {
         guard !loading, !cleaning else { return }
         pausedByUser = false
         if includeRemovedCopies { omittedIDs = []; schedulePersist(force: true) }
-        requestSync(session: session, manual: true)
+        requestSync(session: session, manual: true, reconcile: includeRemovedCopies)
     }
 
     enum CollectionDownloadState: Equatable {
@@ -288,51 +367,73 @@ struct OfflineRepairAccess: Sendable {
         return file
     }
 
-    func requestCollectionItem(_ id: Int, session: SiteSession) {
-        guard accountID == session.account?.id, !loading, !cleaning else { return }
+    @discardableResult
+    func requestCollectionItem(_ id: Int, session: SiteSession) -> Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        if ViewportAuditQA.enabled { return false }
+        #endif
+        guard canScheduleSync(session), !loading, !cleaning else { return false }
         if omittedIDs.remove(id) != nil { schedulePersist(force: true) }
-        pausedByUser = false
-        requestSync(session: session, manual: true, only: id)
+        // Requesting this work does not resume the rest of a paused inventory.
+        syncQueue.requestItem(id)
+        startQueuedSync(session: session)
+        return true
     }
 
     func download(_ id: Int, session: SiteSession) {
         guard !busy, downloadRecords.contains(where: { $0.id == id }) else { return }
-        requestSync(session: session, manual: true, only: id)
+        requestCollectionItem(id, session: session)
     }
 
-    func requestSync(session: SiteSession, manual: Bool = false, only explicitTargetID: Int? = nil) {
-        let targetID = explicitTargetID ?? pendingCollectionDownloadID
-        let manual = manual || pendingCollectionDownloadID != nil
+    func requestSync(session: SiteSession, manual: Bool = false, reconcile: Bool = false) {
         #if DEBUG && targetEnvironment(simulator)
         if ViewportAuditQA.enabled {
-            if ViewportAuditQA.downloadTasksEnabled, manual, !busy, targetID == nil, let pausedTaskID {
+            if ViewportAuditQA.downloadTasksEnabled, manual, !busy, let pausedTaskID {
                 seedDownloadProgressForQA(pausedTaskID)
             }
             return
         }
         #endif
-        self.session = session
-        guard !loading, !cleaning, repairs.isEmpty else { return }
-        guard manual || (autoEnabled && !pausedByUser) else { return }
-        guard active, healthy, acceptsBinding(bindingID), let owner = accountID,
-              session.account?.id == owner, session.hasCollectionAccess else { return }
-        if manual, let targetID { pendingCollectionDownloadID = targetID }
+        guard canScheduleSync(session) else { return }
+        if manual || (autoEnabled && !pausedByUser) {
+            syncQueue.requestInventory(manual: manual, reconcile: reconcile)
+        }
+        startQueuedSync(session: session)
+    }
+
+    private func canScheduleSync(_ session: SiteSession) -> Bool {
+        healthy && acceptsBinding(bindingID) && accountID != nil &&
+            session.account?.id == accountID && session.hasCollectionAccess
+    }
+
+    private func startQueuedSync(session: SiteSession) {
+        #if DEBUG && targetEnvironment(simulator)
+        if ViewportAuditQA.enabled { return }
+        #endif
+        guard canScheduleSync(session), active, !loading, !cleaning, repairs.isEmpty,
+              !busy, let owner = accountID else { return }
+        let automatic = autoEnabled && !pausedByUser
+        guard syncQueue.hasWork(automatic: automatic) else { return }
         guard canNetwork else { activity = .waitingForNetwork(networkWaitMessage); return }
-        if busy { rescanRequested = true; return }
-        if pendingCollectionDownloadID == targetID { pendingCollectionDownloadID = nil }
+        guard let work = syncQueue.takeNext(automatic: automatic) else { return }
+        let targetID: Int?
+        switch work {
+        case .item(let id): targetID = id
+        case .inventory: targetID = nil
+        }
         let revision = generation
         let permit = downloadPermit
         let resumedID = targetID == nil ? pausedTaskID : nil
-        if targetID == nil { pausedTaskID = nil }
-        busy = true; status = "正在核对本地空间…"
+        if targetID == nil || targetID == pausedTaskID { pausedTaskID = nil }
+        busy = true
+        status = "正在核对本地空间…"
         worker = Task { [weak self] in
             guard let self else { return }
             defer {
                 if revision == self.generation {
+                    self.syncQueue.finish()
                     self.busy = false; self.currentID = nil; self.progress = nil; self.downloadedBytes = 0; self.worker = nil
-                    if let id = self.pendingCollectionDownloadID {
-                        self.requestSync(session: session, manual: true, only: id)
-                    } else if self.rescanRequested { self.rescanRequested = false; self.requestSync(session: session) }
+                    self.startQueuedSync(session: session)
                 }
             }
             do {
@@ -389,6 +490,44 @@ struct OfflineRepairAccess: Sendable {
         guard canNetwork else { throw CancellationError() }
     }
 
+    /// Mutate each value locally and commit an entire batch in one publication.
+    private func mergeRecords<Change>(_ changes: some Sequence<Change>, id: (Change) -> Int,
+                                     applying apply: (Change, OfflineRecord?) -> OfflineRecord?) {
+        var updated = records
+        var positions = recordPositions
+        var changed = false
+        for change in changes {
+            let workID = id(change)
+            let index = positions[workID]
+            let previous = index.map { updated[$0] }
+            guard let record = apply(change, previous), record != previous else { continue }
+            if let index {
+                updated[index] = record
+            } else {
+                positions[workID] = updated.count
+                updated.append(record)
+            }
+            changed = true
+        }
+        if changed { records = updated }
+    }
+
+    private func commitMembership(_ results: [(id: Int, folders: Set<Int>?)], versions: [Int: Int]) {
+        let checkedAt = Date()
+        mergeRecords(results, id: { $0.id }) { result, current in
+            guard self.acceptsMembership(result.id, version: versions[result.id, default: 0]),
+                  var record = current else { return nil }
+            if let folders = result.folders {
+                record.collectionIDs = folders
+                record.cloudState = folders.isEmpty ? .localOnly : .saved
+                record.checkedAt = checkedAt
+            } else {
+                record.cloudState = .unknown
+            }
+            return record
+        }
+    }
+
     func refreshTags(session: SiteSession) async {
         guard !busy, !loading, acceptsBinding(bindingID), active, canNetwork, let owner = accountID, session.account?.id == owner else { return }
         let ids = records.filter { $0.tagNames == nil }.map(\.id)
@@ -397,7 +536,7 @@ struct OfflineRepairAccess: Sendable {
         defer {
             if revision == generation {
                 busy = false
-                if rescanRequested { rescanRequested = false; requestSync(session: session) }
+                startQueuedSync(session: session)
             }
         }
         for offset in stride(from: 0, to: ids.count, by: 30) {
@@ -406,8 +545,10 @@ struct OfflineRepairAccess: Sendable {
                 let batch = Array(ids[offset..<min(offset + 30, ids.count)])
                 let items = try await session.mediaItems(ids: batch)
                 try check(owner, revision)
-                for item in items {
-                    if let names = item.tagNames, let index = records.firstIndex(where: { $0.id == item.id }) { records[index].tagNames = names }
+                mergeRecords(items, id: { $0.id }) { item, current in
+                    guard let names = item.tagNames, var record = current else { return nil }
+                    record.tagNames = names
+                    return record
                 }
                 try await persist(force: true)
             } catch { break }
@@ -420,6 +561,7 @@ struct OfflineRepairAccess: Sendable {
             try await syncCollectionItem(targetID, session: session, owner: owner, revision: revision, permit: permit)
             return
         }
+        let versions = membershipVersions
         try await session.refreshCollections(); try check(owner, revision)
         var sources: [Int: MediaItem] = [:], membership: [Int: Set<Int>] = [:]
         for collection in session.collections {
@@ -429,15 +571,17 @@ struct OfflineRepairAccess: Sendable {
                 let page = try await session.collectionPage(id: collection.id, filter: FeedFilter(), cursor: cursor, allAccessibleLevels: true, includeTags: true)
                 try check(owner, revision)
                 for id in page.metadata.sourceIDs ?? page.items.map(\.id) { membership[id, default: []].insert(collection.id) }
-                for item in page.items where item.id > 0 && item.isSupported {
-                    sources[item.id] = item
-                    if let index = records.firstIndex(where: { $0.id == item.id }) {
-                        records[index].username = item.username; records[index].creatorID = item.creatorID
-                        if let names = item.tagNames { records[index].tagNames = names }
-                    } else if !omittedIDs.contains(item.id) {
-                        records.append(.init(id: item.id, video: item.isVideo, username: item.username, creatorID: item.creatorID, browsingLevel: item.browsingLevel, collectionIDs: [collection.id], cloudState: .saved))
-                        records[records.count - 1].tagNames = item.tagNames
-                    }
+                let visibleItems = page.items.filter { $0.id > 0 && $0.isSupported }
+                for item in visibleItems { sources[item.id] = item }
+                mergeRecords(visibleItems, id: { $0.id }) { item, current in
+                    guard self.acceptsMembership(item.id, version: versions[item.id, default: 0]) else { return nil }
+                    guard current != nil || !self.omittedIDs.contains(item.id) else { return nil }
+                    var record = current ?? OfflineRecord(id: item.id, video: item.isVideo, username: nil,
+                        creatorID: nil, browsingLevel: item.browsingLevel, collectionIDs: [collection.id], cloudState: .saved)
+                    record.username = item.username
+                    record.creatorID = item.creatorID
+                    if let names = item.tagNames { record.tagNames = names }
+                    return record
                 }
                 status = "已扫描 \(sources.count) 项可访问收藏"
                 try await persist()
@@ -448,25 +592,27 @@ struct OfflineRepairAccess: Sendable {
         }
         // Only a complete scan may establish missing candidates. Check membership
         // separately because a hidden/unavailable image can be omitted from a grid.
-        for id in records.map(\.id) {
+        commitMembership(membership.map { (id: $0.key, folders: $0.value) }, versions: versions)
+        let missing = records.filter { membership[$0.id] == nil && $0.cloudState != .localOnly }.map(\.id)
+        var results: [(id: Int, folders: Set<Int>?)] = []
+        for id in missing {
             try check(owner, revision)
-            guard let index = records.firstIndex(where: { $0.id == id }) else { continue }
-            if let folders = membership[id] {
-                records[index].collectionIDs = folders; records[index].cloudState = .saved; records[index].checkedAt = Date()
-            } else if records[index].cloudState != .localOnly {
-                do {
-                    let folders = try await session.allSavedMembership(id)
-                    try check(owner, revision)
-                    if let index = records.firstIndex(where: { $0.id == id }) {
-                        records[index].collectionIDs = folders; records[index].cloudState = folders.isEmpty ? .localOnly : .saved; records[index].checkedAt = Date()
-                    }
-                } catch is CancellationError { throw CancellationError() }
-                catch {
-                    try check(owner, revision)
-                    if let index = records.firstIndex(where: { $0.id == id }) { records[index].cloudState = .unknown }
-                }
+            guard acceptsMembership(id, version: versions[id, default: 0]) else { continue }
+            do {
+                let folders = try await session.allSavedMembership(id)
+                try check(owner, revision)
+                results.append((id, folders))
+            } catch is CancellationError { throw CancellationError() }
+            catch {
+                try check(owner, revision)
+                results.append((id, nil))
+            }
+            if results.count == 30 {
+                commitMembership(results, versions: versions)
+                results.removeAll(keepingCapacity: true)
             }
         }
+        commitMembership(results, versions: versions)
         lastScan = Date(); try await persist(force: true)
         try check(owner, revision)
         var downloadIDs = sources.keys.sorted(by: >)
@@ -474,7 +620,7 @@ struct OfflineRepairAccess: Sendable {
             downloadIDs.remove(at: index)
             downloadIDs.insert(resumedID, at: 0)
         }
-        try await download(sources, ids: downloadIDs, owner: owner, revision: revision, permit: permit)
+        try await download(sources, ids: downloadIDs, versions: versions, owner: owner, revision: revision, permit: permit)
         try check(owner, revision)
         guard case .normal = activity else { return }
         let failed = records.filter { $0.fileState == .failed }.count
@@ -489,47 +635,52 @@ struct OfflineRepairAccess: Sendable {
             media: { try await session.mediaItem(id: $0, includeTags: true) },
             validate: {
                 try self.check(owner, revision); try permit.check()
-                guard self.membershipVersions[id, default: 0] == membershipVersion else { throw CancellationError() }
+                guard self.acceptsMembership(id, version: membershipVersion) else { throw CancellationError() }
             })
         try check(owner, revision)
         try permit.check()
         switch resolution {
         case .notSaved:
             // This response establishes only this item's membership, never a complete inventory.
-            if let index = records.firstIndex(where: { $0.id == id }) {
-                records[index].collectionIDs = []; records[index].cloudState = .localOnly; records[index].checkedAt = Date()
-            }
+            commitMembership([(id, [])], versions: [id: membershipVersion])
             try await persist(force: true)
             try check(owner, revision)
             status = "作品已不在收藏中，保留本地副本"
         case .saved(let item, let folders):
             guard !omittedIDs.contains(id) else { return }
-            if let index = records.firstIndex(where: { $0.id == id }) {
-                records[index].username = item.username; records[index].creatorID = item.creatorID
-                if let names = item.tagNames { records[index].tagNames = names }
-                records[index].collectionIDs = folders; records[index].cloudState = .saved; records[index].checkedAt = Date()
-            } else {
-                records.append(.init(id: id, video: item.isVideo, username: item.username, creatorID: item.creatorID,
-                                     browsingLevel: item.browsingLevel, collectionIDs: folders, cloudState: .saved))
-                records[records.count - 1].tagNames = item.tagNames
-                records[records.count - 1].checkedAt = Date()
+            mergeRecords([item], id: { $0.id }) { item, current in
+                var record = current ?? OfflineRecord(id: id, video: item.isVideo, username: nil,
+                    creatorID: nil, browsingLevel: item.browsingLevel, collectionIDs: folders, cloudState: .saved)
+                record.username = item.username
+                record.creatorID = item.creatorID
+                if let names = item.tagNames { record.tagNames = names }
+                record.collectionIDs = folders
+                record.cloudState = .saved
+                record.checkedAt = Date()
+                return record
             }
             try await persist(force: true)
             try check(owner, revision)
-            try await download([id: item], ids: [id], owner: owner, revision: revision, permit: permit)
+            try await download([id: item], ids: [id], versions: [id: membershipVersion],
+                               owner: owner, revision: revision, permit: permit)
             try check(owner, revision)
-            if case .normal = activity {
+            if acceptsMembership(id, version: membershipVersion), case .normal = activity {
                 status = recordsByID[id]?.fileState == .ready ? "已下载作品 #\(id)" : "作品 #\(id) 暂未下载，可稍后重试"
             }
         }
     }
 
-    private func download(_ sources: [Int: MediaItem], ids downloadIDs: [Int], owner: Int, revision: Int, permit: OfflineWritePermit) async throws {
+    private func download(_ sources: [Int: MediaItem], ids downloadIDs: [Int], versions: [Int: Int],
+                          owner: Int, revision: Int, permit: OfflineWritePermit) async throws {
         for id in downloadIDs {
             try check(owner, revision)
-            guard !omittedIDs.contains(id), let item = sources[id], let index = records.firstIndex(where: { $0.id == id }), records[index].fileState != .ready else { continue }
+            let membershipVersion = versions[id, default: 0]
+            guard acceptsMembership(id, version: membershipVersion), !omittedIDs.contains(id),
+                  let item = sources[id], let record = recordsByID[id],
+                  record.cloudState == .saved, record.fileState != .ready else { continue }
             let budget = await downloadBudget()
             try check(owner, revision)
+            guard acceptsMembership(id, version: membershipVersion), !omittedIDs.contains(id) else { continue }
             guard budget > 1024 else {
                 recordDownloadFailure(OfflineDownloadDiagnostic.Failure.limit, mediaID: id, stage: .quota)
                 activity = .attention("离线空间已满或可用空间不足，整理后继续")
@@ -537,11 +688,19 @@ struct OfflineRepairAccess: Sendable {
                 return
             }
             currentID = id; progress = nil; downloadedBytes = 0; status = "正在保存 \(item.isVideo ? "视频" : "图片") #\(id)…"
+            let transferPermit = OfflineWritePermit(parent: permit)
+            activeTransfer = (id, transferPermit)
+            defer { if activeTransfer?.permit === transferPermit { activeTransfer = nil } }
             var stage = OfflineDownloadDiagnostic.Stage.validate
-            do { try await save(item, owner: owner, revision: revision, budget: budget, permit: permit, stage: { stage = $0 }) }
-            catch let error where OfflineDownloadDiagnostic.isCancellation(error) { throw CancellationError() }
+            do { try await save(item, owner: owner, revision: revision, budget: budget, permit: transferPermit, stage: { stage = $0 }) }
+            catch let error where OfflineDownloadDiagnostic.isCancellation(error) {
+                try check(owner, revision)
+                guard acceptsMembership(id, version: membershipVersion) else { continue }
+                throw CancellationError()
+            }
             catch let error where OfflineDownloadDiagnostic.isSpaceLimit(downloadDiagnosticError(error)) {
                 try check(owner, revision)
+                guard acceptsMembership(id, version: membershipVersion) else { continue }
                 recordDownloadFailure(OfflineDownloadDiagnostic.Failure.limit, mediaID: id, stage: stage)
                 activity = .attention("当前作品超过剩余离线空间，扩大上限或整理后继续")
                 try await persist(force: true)
@@ -549,8 +708,9 @@ struct OfflineRepairAccess: Sendable {
             }
             catch {
                 try check(owner, revision)
+                guard acceptsMembership(id, version: membershipVersion) else { continue }
                 recordDownloadFailure(error, mediaID: id, stage: stage)
-                if let index = records.firstIndex(where: { $0.id == id }), records[index].fileState != .ready {
+                if let index = recordPositions[id], records[index].fileState != .ready {
                     records[index].fileState = .failed
                 }
                 try await persist()
@@ -591,7 +751,7 @@ struct OfflineRepairAccess: Sendable {
         stage(.validate)
         guard diskUsageKnown else { throw MediaRepairError.storageUnknown }
         guard let directory, let source = item.mediaURL, source.scheme == "https", source.pathExtension.lowercased() != "m3u8",
-              let record = records.first(where: { $0.id == item.id }) else { throw ClientError.invalidResponse }
+              let record = recordsByID[item.id] else { throw ClientError.invalidResponse }
         let target = directory.appendingPathComponent(record.fileName)
         var copied = false
         if let lease = await MediaCache.shared.leaseCached(source, video: item.isVideo) {
@@ -614,9 +774,11 @@ struct OfflineRepairAccess: Sendable {
                 // The protected file was unreadable. Retry the source without
                 // treating a failed copy as a completed offline installation.
                 try check(owner, revision)
+                try permit.check()
             }
         }
         if !copied {
+            try permit.check()
             stage(.fetch)
             let temporary = try await BoundedDownload.fetch(source, maxBytes: budget, reserveBytes: 1_000_000_000) { [weak self] bytes, total in
                 Task { @MainActor in
@@ -634,8 +796,12 @@ struct OfflineRepairAccess: Sendable {
             }.value
         }
         try check(owner, revision)
-        if let index = records.firstIndex(where: { $0.id == item.id }) {
-            records[index].fileState = .ready; records[index].savedAt = Date()
+        try permit.check()
+        mergeRecords([item.id], id: { $0 }) { _, current in
+            guard var record = current else { return nil }
+            record.fileState = .ready
+            record.savedAt = Date()
+            return record
         }
         await refreshFileSize(item.id)
         try check(owner, revision)
@@ -646,6 +812,7 @@ struct OfflineRepairAccess: Sendable {
             let posterTarget = directory.appendingPathComponent(record.posterName)
             let limit = min(await downloadBudget(), 16 * 1024 * 1024)
             try check(owner, revision)
+            try permit.check()
             if limit > 1024, let file = try? await BoundedDownload.fetch(poster, maxBytes: limit, reserveBytes: 1_000_000_000) {
                 defer { discardTemporary(file) }
                 try check(owner, revision)
@@ -662,27 +829,62 @@ struct OfflineRepairAccess: Sendable {
         try await persist()
     }
 
-    func accept(_ update: SavedMembershipUpdate) {
+    private func acceptsMembership(_ id: Int, version: Int) -> Bool {
+        membershipVersions[id, default: 0] == version && stagedBatchMembership[id] == nil
+    }
+
+    private func invalidateMembership(_ id: Int) {
+        // A confirmed edit supersedes inventory reads, active transfers, and conditional deletes.
+        membershipVersions[id, default: 0] += 1
+        if let activeTransfer, activeTransfer.id == id { activeTransfer.permit.invalidate() }
+        if let conditionalRemoval, conditionalRemoval.ids.contains(id) { conditionalRemoval.permit.invalidate() }
+    }
+
+    func stageBatchMembership(_ update: SavedMembershipUpdate, restoreLocalCopy: Bool) {
         guard acceptsBinding(bindingID), update.accountID == accountID else { return }
-        // Even a newly saved item without a local record can have an in-flight lookup.
-        membershipVersions[update.imageID, default: 0] += 1
-        if !update.collectionIDs.isEmpty {
-            pausedByUser = false
-            omittedIDs.remove(update.imageID)
-            pendingCollectionDownloadID = update.imageID
-        }
-        guard let index = records.firstIndex(where: { $0.id == update.imageID }) else { return }
-        records[index].collectionIDs = update.collectionIDs
-        records[index].cloudState = update.collectionIDs.isEmpty ? .unknown : .saved
-        records[index].checkedAt = Date()
-        if let conditionalRemoval, conditionalRemoval.ids.contains(update.imageID) {
-            conditionalRemoval.permit.invalidate()
+        let id = update.imageID
+        invalidateMembership(id)
+        stagedBatchMembership[id] = (update.collectionIDs, restoreLocalCopy)
+        if update.collectionIDs.isEmpty { syncQueue.discardItems([id]) }
+    }
+
+    // The login sheet can invalidate a batch without replacing the account
+    // binding. Keep version fences, but let the next inventory read these IDs.
+    func discardBatchMembership() {
+        stagedBatchMembership.removeAll(keepingCapacity: true)
+    }
+
+    func commitBatchMembership() {
+        guard acceptsBinding(bindingID), !stagedBatchMembership.isEmpty else { return }
+        let changes = stagedBatchMembership
+        stagedBatchMembership.removeAll(keepingCapacity: true)
+        commitMembership(changes.map { (id: $0.key, folders: $0.value.folders) }, versions: membershipVersions)
+        for (id, change) in changes where change.restoreLocalCopy && !change.folders.isEmpty {
+            omittedIDs.remove(id)
         }
         schedulePersist(force: true)
     }
 
+    func accept(_ update: SavedMembershipUpdate) {
+        guard acceptsBinding(bindingID), update.accountID == accountID else { return }
+        let id = update.imageID
+        invalidateMembership(id)
+        let previous = recordsByID[id]
+        commitMembership([(id, update.collectionIDs)], versions: membershipVersions)
+        let wasOmitted: Bool
+        if update.collectionIDs.isEmpty {
+            wasOmitted = false
+            syncQueue.discardItems([id])
+        } else {
+            wasOmitted = omittedIDs.remove(id) != nil
+            syncQueue.requestItem(id, superseding: true)
+        }
+        if wasOmitted || previous != recordsByID[id] { schedulePersist(force: true) }
+        if let session { startQueuedSync(session: session) }
+    }
+
     func opened(_ id: Int, binding scope: UUID) {
-        guard acceptsBinding(scope), let index = records.firstIndex(where: { $0.id == id }) else { return }
+        guard acceptsBinding(scope), let index = recordPositions[id] else { return }
         records[index].lastOpenedAt = Date()
         schedulePersist()
     }
@@ -691,6 +893,7 @@ struct OfflineRepairAccess: Sendable {
         guard acceptsBinding(bindingID), !loading, !cleaning, healthy, let directory, let accountID else { return }
         pause(reason: "正在清理本地副本…")
         if let pausedTaskID, ids.contains(pausedTaskID) { self.pausedTaskID = nil }
+        syncQueue.discardItems(ids)
         cleaning = true
         busy = true
         invalidateRepairs(for: ids)
@@ -711,18 +914,26 @@ struct OfflineRepairAccess: Sendable {
             self.conditionalRemoval = nil
             switch result {
             case .success(let value):
-                self.omittedIDs = exclusions
+                let membershipChanged = membership.map { (try? $0.check()) == nil } ?? false
+                if !membershipChanged {
+                    self.omittedIDs = exclusions
+                    if let removed = value.removed { self.records.removeAll { removed.contains($0.id) } }
+                }
                 self.applyIndexSize(value.indexSize)
-                if let removed = value.removed { self.records.removeAll { removed.contains($0.id) } }
                 if let snapshot = value.snapshot { self.apply(snapshot, directory: directory) }
                 else { self.diskUsageKnown = false }
-                self.activity = value.removed?.count == ids.count
-                    ? .normal("已清理 \(ids.count) 项本地副本，云端收藏保留")
-                    : .attention("部分文件暂时无法清理，请稍后重试")
+                if membershipChanged {
+                    self.activity = .attention("收藏状态已更新，请重新核对")
+                } else {
+                    self.activity = value.removed?.count == ids.count
+                        ? .normal("已清理 \(ids.count) 项本地副本，云端收藏保留")
+                        : .attention("部分文件暂时无法清理，请稍后重试")
+                }
             case .failure(let error):
                 self.activity = .attention(error is CancellationError ? "收藏状态已更新，请重新核对" : "本地目录未能保存，清理已停止")
             }
             self.schedulePersist(force: true)
+            if let session = self.session { self.startQueuedSync(session: session) }
         })
     }
 
@@ -737,7 +948,13 @@ struct OfflineRepairAccess: Sendable {
         busy = true
         worker = Task {
             var confirmed = Set<Int>()
-            defer { if generation == revision { busy = false; worker = nil } }
+            defer {
+                if generation == revision {
+                    busy = false
+                    worker = nil
+                    startQueuedSync(session: session)
+                }
+            }
             for (offset, id) in candidates.enumerated() {
                 let membershipVersion = membershipVersions[id, default: 0]
                 do {
@@ -745,18 +962,14 @@ struct OfflineRepairAccess: Sendable {
                     status = "正在核对 \(offset + 1) / \(candidates.count)…"
                     let folders = try await session.allSavedMembership(id)
                     try check(owner, revision)
-                    guard membershipVersions[id, default: 0] == membershipVersion else { continue }
+                    guard acceptsMembership(id, version: membershipVersion) else { continue }
                     if folders.isEmpty { confirmed.insert(id) }
-                    if let index = records.firstIndex(where: { $0.id == id }) {
-                        records[index].collectionIDs = folders
-                        records[index].cloudState = folders.isEmpty ? .localOnly : .saved
-                        records[index].checkedAt = Date()
-                    }
+                    commitMembership([(id, folders)], versions: [id: membershipVersion])
                 } catch {
                     guard (try? check(owner, revision)) != nil else { return }
                     if error is CancellationError { return }
-                    guard membershipVersions[id, default: 0] == membershipVersion else { continue }
-                    if let index = records.firstIndex(where: { $0.id == id }) { records[index].cloudState = .unknown }
+                    guard acceptsMembership(id, version: membershipVersion) else { continue }
+                    commitMembership([(id, nil)], versions: [id: membershipVersion])
                 }
             }
             guard (try? check(owner, revision)) != nil else { return }
@@ -765,7 +978,9 @@ struct OfflineRepairAccess: Sendable {
                 activity = .attention("没有确认可清理的已取消收藏；待核对文件保留")
             } else {
                 // A membership event can supersede a prior successful check.
-                let stillConfirmed = Set(records.filter { $0.cloudState == .localOnly }.map(\.id))
+                let stillConfirmed = Set(records.filter {
+                    $0.cloudState == .localOnly && stagedBatchMembership[$0.id] == nil
+                }.map(\.id))
                 let removable = confirmed.intersection(stillConfirmed)
                 if removable.isEmpty {
                     schedulePersist(force: true)
@@ -777,8 +992,7 @@ struct OfflineRepairAccess: Sendable {
 
     func clearAll() {
         guard acceptsBinding(bindingID), !loading, !cleaning, let directory, let accountID else { return }
-        pendingCollectionDownloadID = nil
-        rescanRequested = false
+        syncQueue = OfflineCollectionSyncQueue()
         pausedByUser = true
         if healthy {
             removeLocal(Set(records.map(\.id)))
@@ -930,10 +1144,10 @@ struct OfflineRepairAccess: Sendable {
                 guard let self, self.acceptsBinding(access.binding), !self.cleaning else { return }
                 if await self.reconcileFiles(), self.acceptsBinding(access.binding) {
                     self.schedulePersist(force: true)
-                    if self.active, self.autoEnabled, let session = self.session { self.requestSync(session: session) }
+                    if let session = self.session { self.startQueuedSync(session: session) }
                 }
             }
-        } else if active, autoEnabled, let session { requestSync(session: session) }
+        } else if let session { startQueuedSync(session: session) }
     }
 
     private func invalidateRepairs(for ids: Set<Int>? = nil) {
@@ -980,8 +1194,9 @@ struct OfflineRepairAccess: Sendable {
             if size > 0 { updated[index].fileState = .ready }
             else if updated[index].fileState == .ready { updated[index].fileState = .pending }
         }
-        records = updated.filter { !omittedIDs.contains($0.id) || $0.bytes > 0 }
-        posterIDs = posters
+        updated.removeAll { omittedIDs.contains($0.id) && $0.bytes == 0 }
+        if records != updated { records = updated }
+        if posterIDs != posters { posterIDs = posters }
         diskBytes = disk.totalBytes
         indexBytes = disk.sizes[directory.appendingPathComponent("index.json").standardizedFileURL.path] ?? 0
         repairFamilyBytes = repairBytes
@@ -989,19 +1204,23 @@ struct OfflineRepairAccess: Sendable {
     }
 
     private func refreshFileSize(_ id: Int) async {
-        guard acceptsBinding(bindingID), let directory, let record = records.first(where: { $0.id == id }) else { return }
+        guard acceptsBinding(bindingID), let directory, let record = recordsByID[id] else { return }
         let scope = bindingID
         let file = directory.appendingPathComponent(record.fileName)
         let poster = directory.appendingPathComponent(record.posterName)
         let job = files.enqueue({
             try (OfflineFileStore.sizeOrAbsent(file), OfflineFileStore.sizeOrAbsent(poster))
         }, completed: { [weak self] result in
-            guard let self, self.acceptsBinding(scope), let index = self.records.firstIndex(where: { $0.id == id }) else { return }
+            guard let self, self.acceptsBinding(scope), let index = self.recordPositions[id] else { return }
             guard case .success(let sizes) = result else { self.diskUsageKnown = false; return }
             let prior = self.records[index].bytes
             let size = sizes.0 + sizes.1 + (self.repairFamilyBytes[MediaRepairStore.stem(file)] ?? 0)
-            self.records[index].bytes = size
-            if sizes.1 > 0 { self.posterIDs.insert(id) } else { self.posterIDs.remove(id) }
+            if size != prior { self.records[index].bytes = size }
+            if sizes.1 > 0 {
+                if !self.posterIDs.contains(id) { self.posterIDs.insert(id) }
+            } else if self.posterIDs.contains(id) {
+                self.posterIDs.remove(id)
+            }
             self.diskBytes += size - prior
         })
         _ = await job.result

@@ -102,6 +102,7 @@ struct MediaGrid: View {
     var showRoutineTagSummary = true
     var favoriteSelection: Set<Int>? = nil
     var beginSelection: ((MediaItem) -> Void)? = nil
+    var onUserScroll: (() -> Void)? = nil
     let open: (MediaItem) -> Void
     let loadMore: () async -> Void
     @State private var userScrolled = false
@@ -289,7 +290,10 @@ struct MediaGrid: View {
         .onDisappear {
             mounted = false; automaticLoader.cancel(); cancelContinuationAction(); visibility.clear(); coverWindow.clear()
         }
-        .simultaneousGesture(DragGesture(minimumDistance: 10).onChanged { _ in
+        .simultaneousGesture(DragGesture(minimumDistance: 10).onChanged { value in
+            if isVisible, abs(value.translation.height) > abs(value.translation.width) {
+                onUserScroll?()
+            }
             #if DEBUG && targetEnvironment(simulator)
             if AuthorPaging176QA.continuous, isVisible, let key = feed.requestKey, case .creator = key.source {
                 AuthorPaging176QA.dragChanged()

@@ -36,9 +36,9 @@ bash scripts/verify-presentation.sh
 
 ## 版本与下载
 
-**1.1.0（197）** 改进了作者页首屏封面和收藏后台同步。用户可见变化、性能对照和既往版本记录见[版本日志](CHANGELOG.md)。
+**1.1.0（200）** 改进了时间线连续切栏、作者页返回和收藏同步。用户可见变化、性能对照和既往版本记录见[版本日志](CHANGELOG.md)。本次覆盖的场景和验证范围见[构建 200 回归记录](docs/verification/build-200-summary.json)。
 
-[下载 build 197 的侧载 IPA 和版本日志](https://github.com/xueyj96/CivitViewer-iOS/releases/tag/v1.1.0-build197)。重签步骤和从源码构建的命令见[安装说明](docs/SIDELOADING.md)。
+[下载 build 200 的侧载 IPA 和版本日志](https://github.com/xueyj96/CivitViewer-iOS/releases/tag/v1.1.0-build200)。重签步骤和从源码构建的命令见[安装说明](docs/SIDELOADING.md)。
 
 <details>
 <summary>历次构建的功能设计记录</summary>
@@ -265,7 +265,7 @@ bash scripts/install-phone.sh '你的设备名称或标识符'
 - 真机已读到登录账号与关注列表；用户取关后，刷新服务器读回人数变化和作者按钮状态。
 - 用户直接在手机确认上下刷、边缘切换、中央快进快退、边缘 2× 均正常。新增拖动视觉反馈单独绑定最终安装版本记录。
 - Seasonal、Legacy 均观察到真实榜单结果。图片、视频分别保留页面及播放证据。
-- 197 的覆盖安装、模拟器场景与性能对照见[本版校验数据](docs/verification/build-197-summary.json)。
+- 197 的覆盖安装、模拟器场景与性能对照见[197 校验数据](docs/verification/build-197-summary.json)。
 
 ## 接口依据
 

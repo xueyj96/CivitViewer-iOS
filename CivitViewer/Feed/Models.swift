@@ -534,6 +534,14 @@ struct FeedAccumulator {
         deduplicateMediaAssets = value
         return applyPolicyIfChanged()
     }
+    @discardableResult
+    mutating func discardSourceItem(_ id: Int) -> Bool {
+        guard let index = sourceItems.firstIndex(where: { $0.id == id }) else { return false }
+        sourceItems.remove(at: index)
+        // Keep the accepted cursor and suppress repeats of this retired row.
+        rebuild()
+        return true
+    }
     mutating func retainFollowing(_ ids: Set<Int>, current: Int?) {
         sourceItems = sourceItems.filter { item in
             item.id == current || item.creatorID.map { ids.contains($0) } == true

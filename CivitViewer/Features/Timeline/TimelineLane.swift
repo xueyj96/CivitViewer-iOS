@@ -102,11 +102,11 @@ struct TimelineLane: View {
               presentation: presentation,
               restoring: model.restoreState.isBusy)
     }
-    private var filterBinding: Binding<FeedFilter> { .init(get: { model.filter }, set: model.selectFilter) }
+    private var filterBinding: Binding<FeedFilter> { .init(get: { model.filter }, set: { model.selectFilter($0, session: session) }) }
     private var kindBinding: Binding<MediaKind> {
         .init(get: { filter.effectiveKind }, set: { kind in
             guard kind != filter.effectiveKind else { return }
-            pageMotion.select(from: followed, target: .kind(kind), session: session) { model.selectFilter(filter.selecting(kind: kind)) }
+            pageMotion.select(from: followed, target: .kind(kind), session: session) { model.selectFilter(filter.selecting(kind: kind), session: session) }
         })
     }
     private var animatedSourceSelection: Binding<Bool>? {
@@ -494,7 +494,15 @@ struct TimelineLane: View {
         }
         .onChange(of: topRequest) { _, _ in handlePendingTop() }
         .onChange(of: blocklist.names) { _, names in model.applyBlockedTags(names); requestAppearanceFill() }
-        .onChange(of: session.following) { _, ids in Task { await model.followingChanged(ids, session: session) } }
+        .onChange(of: session.following) { _, ids in
+            Task { await model.followingChanged(ids, session: session) }
+            // Both requests validate membership independently, even if the current feed stalls.
+            Task {
+                guard ids == session.following, laneVisible, navigationVisible,
+                      scenePhase == .active, presentation == .stream else { return }
+                await pageMotion.prepareNeighbors(from: followed, session: session, blockedTags: blocklist.names)
+            }
+        }
         .onChange(of: leavingInlinePlayback) { _, leaving in
             if leaving && isVisible { pageMotion.cancel(); restoreInlineOrientation?() }
         }
@@ -576,11 +584,16 @@ struct TimelineLane: View {
         pendingPreset = nil
         guard pending.request.identity == session.feedIdentity,
               pending.request.ownerID == session.tagLibraryOwnerID else { return }
-        model.selectFilter(pending.filter)
+        model.selectFilter(pending.filter, session: session)
     }
 
     private func openCreator(_ route: CreatorRoute) {
-        authorHeaderRoute.preparePresentation(layoutWithDestination: true)
+        // The pager owns an already rendered media surface. Page notices are
+        // siblings of that surface, so captures that include them use the page.
+        let includesNotice = !chrome.hidden && (model.resumeCandidate != nil
+            || (model.notice?.isError == true && model.notice?.recovery == .restartFromStart))
+        let renderedBody = includesNotice ? nil : pageMotion.renderedCanvas(followed: followed)
+        authorHeaderRoute.preparePresentation(.navigationPush(renderedBody: renderedBody))
         chrome.endInlinePlayer()
         creator = route.preparing(session: session, blockedTags: TagBlocklist.shared.names)
     }
@@ -609,7 +622,7 @@ struct TimelineLane: View {
             pageMotion.end(delta) {
                 switch drag.target {
                 case .source(let following): sourceSelection?.wrappedValue = following
-                case .kind(let kind): model.selectFilter(filter.selecting(kind: kind))
+                case .kind(let kind): model.selectFilter(filter.selecting(kind: kind), session: session)
                 }
             }
         case .cancelled, .interrupted:

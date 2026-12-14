@@ -1278,11 +1278,30 @@ final class NativeHeaderRoute {
 
     private enum Phase { case entering, leaving }
 
-    func preparePresentation(tone: PageToneTransition? = nil, layoutWithDestination: Bool = false) {
+    enum Presentation {
+        case cover
+        case navigationPush(renderedBody: UIView?)
+
+        var isPush: Bool {
+            if case .navigationPush = self { return true }
+            return false
+        }
+
+        var captureTiming: PageCanvasSnapshot.Timing {
+            switch self {
+            case .cover: .nextFrame
+            case .navigationPush(let renderedBody): .immediate(renderedBody: renderedBody)
+            }
+        }
+    }
+
+    func preparePresentation(_ presentation: Presentation = .cover, tone: PageToneTransition? = nil) {
+        // A native push can move the source before the next display callback.
+        // Capture the visible work while its viewport is still at rest.
         if let boundary = pageReturnPresenterBoundary ?? presenter, let from = owner(of: boundary) {
             let identity = pageReturnIdentity
             PageEdgeReturnPolicy.cacheVisiblePage(owner: from, identity: identity, cause: .cover,
-                isCurrent: { [weak self, weak boundary, weak from] in
+                timing: presentation.captureTiming, isCurrent: { [weak self, weak boundary, weak from] in
                     guard let self, let boundary, let from,
                           (self.pageReturnPresenterBoundary ?? self.presenter) === boundary,
                           self.pageReturnIdentity == identity,
@@ -1292,7 +1311,7 @@ final class NativeHeaderRoute {
         }
         guard let presenter, let from = owner(of: presenter), let window = presenter.viewIfLoaded?.window else { return }
         let motion = NativeHeaderMotion.forWindow(window)
-        guard motion.beginRoute(from: from, to: nil, id: id, tone: tone, layoutWithDestination: layoutWithDestination) else { return }
+        guard motion.beginRoute(from: from, to: nil, id: id, tone: tone, layoutWithDestination: presentation.isPush) else { return }
         self.motion = motion
         phase = .entering
     }

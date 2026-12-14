@@ -9,13 +9,17 @@ enum OfflineFileStoreError: Error {
 /// A paused download may finish staging but cannot publish its file.
 final class OfflineWritePermit: @unchecked Sendable {
     private let lock = NSLock()
+    private let parent: OfflineWritePermit?
     private var valid = true
+
+    init(parent: OfflineWritePermit? = nil) { self.parent = parent }
 
     func invalidate() {
         lock.withLock { valid = false }
     }
 
     func check() throws {
+        try parent?.check()
         guard lock.withLock({ valid }) else { throw CancellationError() }
     }
 }
@@ -178,7 +182,8 @@ final class OfflineFileStore {
         }
     }
 
-    nonisolated static func remove(_ records: [OfflineRecord], in directory: URL) throws -> Set<Int> {
+    nonisolated static func remove(_ records: [OfflineRecord], in directory: URL,
+                                   membership: OfflineWritePermit? = nil) throws -> Set<Int> {
         try requireDirectory(directory)
         let files = FileManager.default
         let contents = try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
@@ -191,10 +196,13 @@ final class OfflineFileStore {
             do {
                 for file in family + [media, poster] {
                     if try regularFileSize(file) != nil {
+                        try membership?.check()
                         try files.removeItem(at: file)
                     }
                 }
                 removed.insert(record.id)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 // Retain the record so a later cleanup can retry the remaining files.
             }
@@ -208,7 +216,7 @@ final class OfflineFileStore {
         try binding.check()
         try membership?.check()
         let size = try persist(manifest, in: directory)
-        let removed = try? remove(records, in: directory)
+        let removed = try? remove(records, in: directory, membership: membership)
         let snapshot = try? scan(directory: directory)
         return Removal(indexSize: size, removed: removed, snapshot: snapshot)
     }

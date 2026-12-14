@@ -1,0 +1,61 @@
+{
+  "version": "1.1.0",
+  "build": 200,
+  "releaseIPA": {
+    "sha256": "1ea542058ef2a716f241e27e6b6ee5848567cec293c41c60c9f9a4a3a89f3d0a",
+    "bytes": 8919860,
+    "recipientResigningRequired": true
+  },
+  "inputs": {
+    "count": 129,
+    "sourceManifestSHA256": "3199fbcbd472430de995a963f2274b10fcc7124d1ac2c86e62c2e8df5d2930f5"
+  },
+  "ui": {
+    "environment": "iPhone 17 Pro simulator, iOS 27.0, Debug, muted local fixtures",
+    "passedScenarios": [
+      "testAuthorBatchFavoriteRetriesOnlyUnconfirmedWork",
+      "testAuthorDragAndButtonReturnHandoff164",
+      "testAuthorPendingPaginationButtonAndEdgeReturnRemainOperable",
+      "testBlockedCreatorProfilePreview",
+      "testCollectionPendingFileVerificationDoesNotHoldTabsOrOpenStaleWork",
+      "testScrollingCancelsPendingCollectionOpen",
+      "testTimelineAuthorReusesRenderedMedia",
+      "testTimelineEdgeSwipeUsesStartingHalf",
+      "testTimelineFooterRespondsBeforePreviewIsRemoved",
+      "testTimelineKeepsWarmCoverUntilOriginalArrives",
+      "testTimelineMissingSettlementReleasesInputForNextSwitch"
+    ],
+    "captureScope": "Return preview capture only, excludes navigation and loading",
+    "captureFrameMs": [
+      57.34,
+      19.13,
+      16.93,
+      19.07
+    ],
+    "renderedBodyReuseCount": 4
+  },
+  "checks": {
+    "timelineModel": 164,
+    "feedStore": 200,
+    "offlineJob": 45,
+    "offlineProjection": 28,
+    "presentationLifecycle": 144,
+    "presentationLease": 15,
+    "authorBlocklist": 228
+  },
+  "membershipMerge": {
+    "scope": "macOS Swift -O, 1000 in-memory records, three runs, no network, disk or UI",
+    "publications": [
+      3000,
+      1
+    ],
+    "medianMs": [
+      361.0,
+      0.597
+    ]
+  },
+  "scopeLimits": [
+    "Device upgrade deferred",
+    "Real network performance, interrupted sign-in, forced process termination during cleanup and recipient re-signing not tested"
+  ]
+}

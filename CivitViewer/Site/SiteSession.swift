@@ -35,7 +35,18 @@ final class SiteSession: NSObject, ObservableObject, PublicationSource, MediaSea
     @Published private var optimisticBookmark: (imageID: Int, saved: Bool)?
     private var favoriteSaveToken: UUID?
     @Published private(set) var collectionRevision = 0
-    @Published private(set) var savedMembershipUpdate: SavedMembershipUpdate?
+    enum OfflineCollectionChange {
+        case confirmed(SavedMembershipUpdate)
+        case batchConfirmed(SavedMembershipUpdate, restoreLocalCopy: Bool)
+        case batchFinished
+        case batchInvalidated
+        case reconcile
+    }
+
+    private let offlineCollectionChange = PassthroughSubject<OfflineCollectionChange, Never>()
+    var offlineCollectionChanges: AnyPublisher<OfflineCollectionChange, Never> {
+        offlineCollectionChange.eraseToAnyPublisher()
+    }
     private let collectionRead = CollectionRead<[SavedCollection]>()
     private let detailTagRead = ScopedDetailRead<[MediaTag]>()
     private var membershipReadAt: [Int: Date] = [:]
@@ -764,6 +775,7 @@ final class SiteSession: NSObject, ObservableObject, PublicationSource, MediaSea
     }
 
     private func clearCollectionState() {
+        if favoriteSaveToken != nil { offlineCollectionChange.send(.batchInvalidated) }
         detailTagRead.invalidate()
         favoriteSaveToken = nil; savingFavoriteID = nil
         optimisticBookmark = nil
@@ -913,8 +925,14 @@ final class SiteSession: NSObject, ObservableObject, PublicationSource, MediaSea
         var attemptedWrite = false
         defer {
             if favoriteSaveToken == token {
-                if attemptedWrite && acceptsFavoriteSave(token, for: expectedSession) { collectionRevision += 1 }
+                let stillAuthorized = acceptsFavoriteSave(token, for: expectedSession)
                 favoriteSaveToken = nil; savingFavoriteID = nil
+                if stillAuthorized && attemptedWrite {
+                    collectionRevision += 1
+                    offlineCollectionChange.send(.batchFinished)
+                } else if attemptedWrite {
+                    offlineCollectionChange.send(.batchInvalidated)
+                }
             }
         }
 
@@ -938,7 +956,11 @@ final class SiteSession: NSObject, ObservableObject, PublicationSource, MediaSea
                 if !change.isEmpty {
                     if !attemptedWrite { await CollectionListCache.shared.invalidateRows(owner: actorID) }
                     attemptedWrite = true
-                    _ = try await confirmCollectionChange(change, imageID: id, token: token, for: expectedSession)
+                    let after = try await confirmCollectionChange(change, imageID: id, token: token, for: expectedSession)
+                    guard acceptsFavoriteSave(token, for: expectedSession) else { throw ClientError.accountChanged }
+                    offlineCollectionChange.send(.batchConfirmed(
+                        .init(accountID: actorID, imageID: id, collectionIDs: after), restoreLocalCopy: !removing
+                    ))
                 }
                 try Task.checkCancellation()
                 guard acceptsFavoriteSave(token, for: expectedSession) else { throw ClientError.accountChanged }
@@ -1016,9 +1038,15 @@ final class SiteSession: NSObject, ObservableObject, PublicationSource, MediaSea
         let change = CollectionSelectionChange(original: original, selected: selected, editable: Set(collections.map(\.id)), current: current)
         if !change.isEmpty {
             await CollectionListCache.shared.invalidateRows(owner: actorID)
-            defer { if acceptsFavoriteSave(token, for: expectedSession) { collectionRevision += 1 } }
+            var offlineChange = OfflineCollectionChange.reconcile
+            defer {
+                if acceptsFavoriteSave(token, for: expectedSession) {
+                    collectionRevision += 1
+                    offlineCollectionChange.send(offlineChange)
+                }
+            }
             let after = try await confirmCollectionChange(change, imageID: imageID, token: token, for: expectedSession)
-            savedMembershipUpdate = .init(accountID: actorID, imageID: imageID, collectionIDs: after)
+            offlineChange = .confirmed(.init(accountID: actorID, imageID: imageID, collectionIDs: after))
         }
         if case .folders = intent, acceptsFavoriteSave(token, for: expectedSession) {
             rememberCollectionSelection(selected)

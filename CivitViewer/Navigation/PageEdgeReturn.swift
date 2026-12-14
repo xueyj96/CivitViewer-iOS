@@ -23,6 +23,11 @@ import UIKit
         case cancelled
     }
 
+    enum Timing {
+        case nextFrame
+        case immediate(renderedBody: UIView?)
+    }
+
     private static var flights: [ObjectIdentifier: Capture] = [:]
 
     static func isCapturing(in window: UIWindow) -> Bool { flights[ObjectIdentifier(window)] != nil }
@@ -32,7 +37,7 @@ import UIKit
     }
 
     @discardableResult
-    static func capture(owner: UIViewController, token: UUID, capturesImmediately: Bool = false,
+    static func capture(owner: UIViewController, token: UUID, timing: Timing = .nextFrame,
                         completion: @escaping (CaptureResult) -> Void) -> () -> Void {
         guard let geometry = PageBodyViewports.geometry(containing: owner) ?? PageBodyViewports.capturableGeometry(of: owner),
               geometry.owner === owner, let view = owner.viewIfLoaded, let window = view.window,
@@ -47,7 +52,7 @@ import UIKit
         previous?.finish(.cancelled)
         // Superseding invokes the previous completion, which may itself start
         // a newer capture. Only the current owner may mutate drawing state.
-        if flights[key] === capture { capture.start(immediately: capturesImmediately) }
+        if flights[key] === capture { capture.start(timing: timing) }
         return { [weak capture] in capture?.finish(.cancelled) }
     }
 
@@ -80,7 +85,7 @@ import UIKit
             self.completion = completion
         }
 
-        func start(immediately: Bool) {
+        func start(timing: Timing) {
             #if DEBUG && targetEnvironment(simulator)
             let snapshotStart = TransitionCostQA174.start
             defer { TransitionCostQA174.record("pageCapture.start", snapshotStart) }
@@ -92,8 +97,8 @@ import UIKit
                 return  // Keep the registered capture pending until cache invalidation.
             }
             #endif
-            if immediately {
-                render(view)
+            if case .immediate(let renderedBody) = timing {
+                render(view, renderedBody: renderedBody)
                 return
             }
             deadline = Task { [weak self] in
@@ -106,7 +111,7 @@ import UIKit
             }
         }
 
-        private func render(_ view: UIView) {
+        private func render(_ view: UIView, renderedBody: UIView? = nil) {
             #if DEBUG && targetEnvironment(simulator)
             let snapshotStart = TransitionCostQA174.start
             defer { TransitionCostQA174.record("pageCapture.frame", snapshotStart) }
@@ -119,6 +124,14 @@ import UIKit
             let headerMotion = NativeHeaderMotion.forWindow(window)
             let header = headerMotion.settledContent(for: owner)
             let footer = PageReturnFooterPreview.capture(for: owner, header: header, in: window)
+            let background = AppTheme.returnCanvasColor(appearance: header?.appearance
+                ?? headerMotion.appearance(for: owner), in: window)
+            if canRender(view, for: owner, in: window), let renderedBody,
+               let (pixels, windowFrame) = snapshotRenderedBody(renderedBody, in: view, owner: owner, window: window),
+               canRender(view, for: owner, in: window) {
+                install(pixels, at: windowFrame, background: background, owner: owner, header: header, footer: footer)
+                return
+            }
             if canRender(view, for: owner, in: window) {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
@@ -133,21 +146,56 @@ import UIKit
                 if canRender(view, for: owner, in: window),
                    let pixels = view.resizableSnapshotView(from: canvas, afterScreenUpdates: true, withCapInsets: .zero),
                    canRender(view, for: owner, in: window) {
-                    pixels.isUserInteractionEnabled = false; pixels.accessibilityElementsHidden = true
-                    let plane = UIView(frame: CGRect(origin: .zero, size: frame.size))
-                    plane.backgroundColor = AppTheme.returnCanvasColor(appearance: header?.appearance
-                        ?? headerMotion.appearance(for: owner), in: window)
-                    plane.isUserInteractionEnabled = false; plane.accessibilityElementsHidden = true
-                    plane.clipsToBounds = true
-                    pixels.frame = plane.bounds; plane.addSubview(pixels)
                     // The recipient can mount the body and its fixed controls in
                     // this transaction before the source controls are released.
-                    finish(.captured(CapturedPageCanvas(owner: owner, pixels: plane, frame: frame,
-                        readingFrame: readingFrame, header: header, footer: footer)))
+                    install(pixels, at: frame, background: background, owner: owner, header: header, footer: footer)
                     return
                 }
             }
             finish(.unavailable)
+        }
+
+        private func snapshotRenderedBody(_ body: UIView, in root: UIView, owner: UIViewController,
+                                          window: UIWindow) -> (UIView, CGRect)? {
+            guard body !== root, body.window === window, body.isDescendant(of: root), !body.subviews.isEmpty,
+                  !PageBodyViewports.floatingControlViews(in: owner, includePresentationFooter: true,
+                                                          includingSuppressed: true).contains(where: {
+                      $0 === body || $0.isDescendant(of: body)
+                  }) else { return nil }
+            var ancestor: UIView? = body
+            while let view = ancestor, view !== root {
+                guard !view.isHidden, view.alpha >= 0.99, view.layer.mask == nil else { return nil }
+                ancestor = view.superview
+            }
+            let visibleFrame = body.convert(body.bounds, to: window).intersection(frame)
+            guard visibleFrame.width > 1, visibleFrame.height > 1,
+                  visibleFrame.insetBy(dx: -1, dy: -1).contains(readingFrame) else { return nil }
+            let crop = body.convert(visibleFrame, from: window).intersection(body.bounds)
+            #if DEBUG && targetEnvironment(simulator)
+            let started = TransitionCostQA174.start
+            #endif
+            // The media surface excludes fixed chrome, so its committed frame
+            // can be reused without waiting for window updates or hiding controls.
+            guard let pixels = body.resizableSnapshotView(from: crop, afterScreenUpdates: false, withCapInsets: .zero) else {
+                return nil
+            }
+            #if DEBUG && targetEnvironment(simulator)
+            TransitionCostQA174.record("pageCapture.renderedBody", started)
+            #endif
+            return (pixels, visibleFrame)
+        }
+
+        private func install(_ pixels: UIView, at windowFrame: CGRect, background: UIColor, owner: UIViewController,
+                             header: HeaderContent?, footer: PageReturnFooterPreview?) {
+            let plane = UIView(frame: CGRect(origin: .zero, size: frame.size))
+            plane.backgroundColor = background
+            plane.isUserInteractionEnabled = false; plane.accessibilityElementsHidden = true
+            plane.clipsToBounds = true
+            pixels.isUserInteractionEnabled = false; pixels.accessibilityElementsHidden = true
+            pixels.frame = windowFrame.offsetBy(dx: -frame.minX, dy: -frame.minY)
+            plane.addSubview(pixels)
+            finish(.captured(CapturedPageCanvas(owner: owner, pixels: plane, frame: frame,
+                readingFrame: readingFrame, header: header, footer: footer)))
         }
 
         private func canRender(_ view: UIView, for owner: UIViewController, in window: UIWindow) -> Bool {
@@ -213,7 +261,7 @@ enum PageEdgeReturnPolicy {
     /// Capture while this owner is still visibly mounted, before a push/cover.
     /// UIKit owns the raster-backed snapshot; the real page never moves.
     static func cacheVisiblePage(owner: UIViewController, identity: AnyHashable?, cause: CaptureCause = .disappearance,
-                                 isCurrent: (() -> Bool)? = nil) {
+                                 timing: PageCanvasSnapshot.Timing = .nextFrame, isCurrent: (() -> Bool)? = nil) {
         if cause == .cover, let isCurrent {
             guard isCurrent() else { return }
             // A new explicit entry may now represent a different work in the
@@ -236,7 +284,7 @@ enum PageEdgeReturnPolicy {
         }
         // Caching the outgoing page is optional and owns no input. Any body
         // transition using the capture has its own interaction policy.
-        _ = PageCanvasSnapshot.capture(owner: owner, token: UUID()) { [weak owner, weak window] result in
+        _ = PageCanvasSnapshot.capture(owner: owner, token: UUID(), timing: timing) { [weak owner, weak window] result in
             guard let owner, let window, case let .captured(canvas) = result, canvas.owner === owner else { return }
             if cause == .cover, let isCurrent {
                 guard isCurrent() else { return }
@@ -1318,10 +1366,11 @@ private final class PageReturnDriver: NSObject, UIGestureRecognizerDelegate {
             PageCanvasSnapshot.captureToHoldForQA = flight.bodyToken
         }
         #endif
-        let capturesImmediately = flight.navigation != nil && flight.canvasStyle?.role == .ordinary
+        let timing: PageCanvasSnapshot.Timing = flight.navigation != nil && flight.canvasStyle?.role == .ordinary
+            ? .immediate(renderedBody: nil) : .nextFrame
         var delivered = false
         let cancelCapture = PageCanvasSnapshot.capture(owner: owner, token: flight.bodyToken,
-            capturesImmediately: capturesImmediately) { [weak self, weak flight] result in
+                                                       timing: timing) { [weak self, weak flight] result in
             delivered = true
             guard let self, let flight else { return }
             #if DEBUG && targetEnvironment(simulator)

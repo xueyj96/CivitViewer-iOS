@@ -10,12 +10,16 @@ enum TimelinePageTarget: Equatable {
 /// Owns only a short-lived body preview. Feed models and the single active
 /// player remain with their existing owners; bars never enter this container.
 @MainActor final class TimelinePageMotion {
-    private struct Entry { weak var model: TimelineModel? }
+    private struct Entry {
+        weak var model: TimelineModel?
+        weak var anchor: UIViewController?
+    }
     private struct PreparationScope {
         let id: UUID
         let from: Bool
         let feedIdentity: String
         let filter: FeedFilter
+        let following: Set<Int>
         let blockedTags: Set<String>
         let cacheGeneration: Int
         let sourceContext: String
@@ -58,6 +62,8 @@ enum TimelinePageTarget: Equatable {
     private var boundary: RenderFrameBoundary?
     private var settlementDeadline: Task<Void, Never>?
     private var interaction: PageTransitionInput?
+    private var settlingTouch: PageReturnTouchObserver?
+    private var waitingPreview: (scope: UUID, axis: String, request: MediaPosterPolicy.CoverRequest)?
     private var flightID: UUID?
     private var from: Bool?
     private var target: TimelinePageTarget?
@@ -74,6 +80,8 @@ enum TimelinePageTarget: Equatable {
     private var qaLastX: CGFloat = 0
     private var qaSettleFrames = 0
     private var qaBlocked = 0
+    private var qaProtectedBody = 0
+    private var qaBlockedBar = 0
     private func sampleQA(phase: String? = nil) {
         guard let label = qaLabel else { return }
         let x = sourceCopy?.layer.presentation()?.affineTransform().tx ?? sourceCopy?.transform.tx ?? 0
@@ -84,15 +92,24 @@ enum TimelinePageTarget: Equatable {
             if abs(x - qaRelease) > 1, abs(x - endpoint) > 1, abs(x - qaLastX) > 0.25 {
                 qaSettleFrames += 1
                 if let window, PageInteractionShield.blocksNewTouches(in: window) { qaBlocked += 1 }
+                if let covers = settlingTouch?.coversDepartingBody, let window, let visual = visuals.first {
+                    let outgoing = committed ? visual.source : visual.target
+                    let strip = (outgoing.layer.presentation()?.frame ?? outgoing.frame).intersection(window.bounds)
+                    if strip.width > 1, covers(CGPoint(x: strip.midX, y: window.bounds.midY)) {
+                        qaProtectedBody += 1
+                        if let footer = PageBodyViewports.fixedBottomBarFrame(in: window),
+                           covers(CGPoint(x: strip.midX, y: footer.midY)) { qaBlockedBar += 1 }
+                    }
+                }
             }
         }
         qaLastX = x
-        label.accessibilityValue = "phase=\(phase ?? (settling ? "settling" : "dragging"));peak=\(qaPeak);settleFrames=\(qaSettleFrames);settleTravel=\(qaTravel);blocked=\(qaBlocked);x=\(x);width=\(width);top=\(container?.frame.minY ?? 0);canvasTop=\(container.map { $0.convert($0.bounds, to: window).minY } ?? -1);canvasBottom=\(container.map { $0.convert($0.bounds, to: window).maxY } ?? -1);stages=\(visuals.count);windowHosted=\(container?.superview === window)"
+        label.accessibilityValue = "phase=\(phase ?? (settling ? "settling" : "dragging"));peak=\(qaPeak);settleFrames=\(qaSettleFrames);settleTravel=\(qaTravel);blocked=\(qaBlocked);protectedBody=\(qaProtectedBody);blockedBar=\(qaBlockedBar);x=\(x);width=\(width);top=\(container?.frame.minY ?? 0);canvasTop=\(container.map { $0.convert($0.bounds, to: window).minY } ?? -1);canvasBottom=\(container.map { $0.convert($0.bounds, to: window).maxY } ?? -1);stages=\(visuals.count);windowHosted=\(container?.superview === window)"
         if let flightID, let value = label.accessibilityValue { label.accessibilityValue = value + ";flight=" + flightID.uuidString }
     }
     private func startQA(in window: UIWindow) {
         guard ProcessInfo.processInfo.arguments.contains("--qa-pager-touch-trace") else { return }
-        qaPeak = 0; qaRelease = 0; qaTravel = 0; qaLastX = 0; qaSettleFrames = 0; qaBlocked = 0
+        qaPeak = 0; qaRelease = 0; qaTravel = 0; qaLastX = 0; qaSettleFrames = 0; qaBlocked = 0; qaProtectedBody = 0; qaBlockedBar = 0
         let label = qaLabel ?? UILabel(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
         label.text = "timeline body motion"; label.alpha = 0.01; label.isAccessibilityElement = true
         label.accessibilityIdentifier = "timeline.page-motion.qa"
@@ -105,11 +122,12 @@ enum TimelinePageTarget: Equatable {
     var isInteracting: Bool { flightID != nil }
     var activeDragID: UUID? { settling ? nil : flightID }
 
-    func register(model: TimelineModel, followed: Bool) {
-        entries[followed] = Entry(model: model)
+    func register(model: TimelineModel, followed: Bool, anchor: UIViewController) {
+        entries[followed] = Entry(model: model, anchor: anchor)
     }
 
     func registerCanvas(_ view: UIView, followed: Bool) { canvases[followed] = WeakView(value: view) }
+    func renderedCanvas(followed: Bool) -> UIView? { canvases[followed]?.value }
     func registerStage(_ view: UIView, followed: Bool) { stages[followed] = WeakView(value: view) }
 
     func prepareNeighbors(from followed: Bool, session: SiteSession, blockedTags: Set<String>) async {
@@ -117,7 +135,7 @@ enum TimelinePageTarget: Equatable {
         let identity = session.feedIdentity, filter = model.filter
         let generation = MediaCache.shared.repairGeneration
         if let active = preparationScope, active.from == followed, active.feedIdentity == identity,
-           active.filter == filter, active.blockedTags == blockedTags, active.cacheGeneration == generation {
+           active.filter == filter, active.following == session.following, active.blockedTags == blockedTags, active.cacheGeneration == generation {
             return
         }
         let token = UUID()
@@ -129,17 +147,24 @@ enum TimelinePageTarget: Equatable {
         let sourceContext = identity + ":timeline-source:\(followed)"
         let kindContext = identity + ":timeline-kind:\(followed):\(filter.effectiveKind.rawValue)"
         let scope = PreparationScope(id: token, from: followed, feedIdentity: identity, filter: filter,
-            blockedTags: blockedTags, cacheGeneration: generation, sourceContext: sourceContext, kindContext: kindContext)
+            following: session.following, blockedTags: blockedTags, cacheGeneration: generation, sourceContext: sourceContext, kindContext: kindContext)
         preparationScope = scope; preparedPreviews.removeAll(keepingCapacity: true)
         func handler(axis: String, context: String) -> (String, Int, PreparedCoverPreview) -> Void {
-            { [weak self] deliveredContext, generation, preview in
+            { [weak self, weak session] deliveredContext, generation, preview in
                 guard let self, let active = self.preparationScope, active.id == token,
                       active.from == followed, active.feedIdentity == identity, active.filter == filter,
+                      let session, session.feedIdentity == identity, active.following == session.following,
                       active.cacheGeneration == generation, generation == MediaCache.shared.repairGeneration,
                       deliveredContext == context, preview.context == context,
                       preview.cacheGeneration == generation else { return }
                 self.preparedPreviews[axis] = PreparedPreview(scopeID: token, from: followed, axis: axis,
                     context: context, cacheGeneration: generation, request: preview.request, image: preview.image)
+                // A cache miss at touch-down may finish while the user is still dragging.
+                if let waiting = self.waitingPreview, waiting.scope == token, waiting.axis == axis,
+                   waiting.request == preview.request, self.flightID != nil {
+                    self.visuals.forEach { $0.image.image = preview.image }
+                    self.waitingPreview = nil
+                }
             }
         }
         kindPreloader.onCoverReady = handler(axis: "kind", context: kindContext)
@@ -149,7 +174,7 @@ enum TimelinePageTarget: Equatable {
             guard let self, self.preparationScope?.id == token, !Task.isCancelled,
                   identity == session.feedIdentity, model.filter == filter,
                   generation == MediaCache.shared.repairGeneration else { return }
-            self.kindPreloader.update(model.previewItem(otherKind: true, identity: identity).map { [$0] } ?? [],
+            self.kindPreloader.update(model.previewItem(otherKind: true, session: session).map { [$0] } ?? [],
                                       after: -1, count: 3, context: kindContext,
                                       wifiOnly: wifi, concurrency: concurrency, coverOnly: true)
         }
@@ -160,7 +185,7 @@ enum TimelinePageTarget: Equatable {
                 guard let self, self.preparationScope?.id == token, !Task.isCancelled,
                       identity == session.feedIdentity,
                       generation == MediaCache.shared.repairGeneration else { return }
-                self.sourcePreloader.update(sourceModel.previewItem(otherKind: false, identity: identity).map { [$0] } ?? [],
+                self.sourcePreloader.update(sourceModel.previewItem(otherKind: false, session: session).map { [$0] } ?? [],
                                             after: -1, count: 3, context: sourceContext,
                                             wifiOnly: wifi, concurrency: concurrency, coverOnly: true)
             }
@@ -219,10 +244,10 @@ enum TimelinePageTarget: Equatable {
         let context: String
         switch target {
         case .source(let other):
-            item = entries[other]?.model?.previewItem(otherKind: false, identity: session.feedIdentity)
+            item = entries[other]?.model?.previewItem(otherKind: false, session: session)
             axis = "source"; context = session.feedIdentity + ":timeline-source:\(followed)"
         case .kind:
-            item = entries[followed]?.model?.previewItem(otherKind: true, identity: session.feedIdentity)
+            item = entries[followed]?.model?.previewItem(otherKind: true, session: session)
             axis = "kind"
             context = session.feedIdentity + ":timeline-kind:\(followed):\(entries[followed]?.model?.filter.effectiveKind.rawValue ?? "")"
         }
@@ -239,7 +264,7 @@ enum TimelinePageTarget: Equatable {
                 let scope = preparationScope
                 let slot = preparedPreviews[axis]
                 let scopeMatches = if let scope {
-                    scope.from == followed && scope.feedIdentity == session.feedIdentity &&
+                    scope.from == followed && scope.feedIdentity == session.feedIdentity && scope.following == session.following &&
                     scope.filter == entries[followed]?.model?.filter &&
                     (axis == "source" ? scope.sourceContext : scope.kindContext) == context &&
                     scope.cacheGeneration == MediaCache.shared.repairGeneration
@@ -251,8 +276,10 @@ enum TimelinePageTarget: Equatable {
                     slot.scopeID == scope.id, slot.from == followed, slot.axis == axis,
                     slot.context == context, slot.cacheGeneration == scope.cacheGeneration,
                     slot.request == request { slot.image }
-                    else if scopeMatches { MediaCache.shared.preparedCoverMemory(request) }
-                    else { nil }
+                    else { MediaCache.shared.preparedCoverMemory(request) }
+                if pixels == nil, scopeMatches, let scope {
+                    waitingPreview = (scope.id, axis, request)
+                }
                 visuals.forEach { $0.image.image = pixels }
             }
         }
@@ -291,6 +318,11 @@ enum TimelinePageTarget: Equatable {
         // A lost render or animator callback must not leave the window blocked.
         // Selection has already been decided and remains with the timeline.
         settlementDeadline = Task { [weak self] in
+            #if DEBUG && targetEnvironment(simulator)
+            if ProcessInfo.processInfo.arguments.contains("--qa-hold-timeline-reveal") {
+                do { try await Task.sleep(for: .seconds(12)) } catch { return }
+            }
+            #endif
             do { try await Task.sleep(for: .milliseconds(700)) } catch { return }
             guard let self, self.flightID == id else { return }
             self.cancel(phase: accepts ? "completed" : "cancelled", reason: "settlement-timeout")
@@ -299,6 +331,37 @@ enum TimelinePageTarget: Equatable {
         boundary = RenderFrameBoundary { [weak self] in
             guard let self, self.flightID == id else { return }
             self.boundary = nil
+            // Once selection has been rendered, only the visual copies are moving.
+            // A new touch lands on the live page and retires the copies immediately.
+            self.interaction?.release(id)
+            self.interaction = nil
+            if let window = self.window {
+                let observer = PageReturnTouchObserver(frame: window.bounds)
+                // Hit testing precedes gesture observation. Protect just the
+                // outgoing pixels so a tap there cannot activate another work.
+                let lane: Bool?
+                if self.committed, case .source(let next) = self.target { lane = next }
+                else { lane = self.from }
+                if let lane, let anchor = self.entries[lane]?.anchor,
+                   let owner = PageViewportGeometry.owner(of: anchor),
+                   let viewport = PageBodyViewports.geometry(containing: owner),
+                   let root = viewport.owner.viewIfLoaded {
+                    let reading = root.convert(viewport.rect, to: window)
+                    observer.coversDepartingBody = { [weak self] point in
+                        guard let self, self.flightID == id, reading.contains(point),
+                              let visual = self.visuals.first else { return false }
+                        let outgoing = self.committed ? visual.source : visual.target
+                        let frame = outgoing.layer.presentation()?.frame ?? outgoing.frame
+                        return frame.contains(point)
+                    }
+                }
+                observer.onNewTouch = { [weak self] in
+                    guard let self, self.flightID == id else { return }
+                    self.finishVisualsForNewInput()
+                }
+                self.settlingTouch = observer
+                observer.install(in: window)
+            }
             let animator = UIViewPropertyAnimator(duration: UIAccessibility.isReduceMotionEnabled ? 0 : 0.26,
                 controlPoint1: CGPoint(x: 0.22, y: 0.8), controlPoint2: CGPoint(x: 0.32, y: 1)) {
                     let end = accepts ? self.sign * self.width : 0
@@ -316,6 +379,13 @@ enum TimelinePageTarget: Equatable {
                     guard accepts, !UIAccessibility.isReduceMotionEnabled else {
                         self.cancel(phase: accepts ? "completed" : "cancelled"); return
                     }
+                    #if DEBUG && targetEnvironment(simulator)
+                    if ProcessInfo.processInfo.arguments.contains("--qa-hold-timeline-reveal") {
+                        self.qaSampler?.cancel()
+                        self.sampleQA(phase: "awaiting-reveal")
+                        return
+                    }
+                    #endif
                     // A poster is not a decoded video frame. Hand the body to
                     // the now-settled live deck with a short, fixed-position blend.
                     let reveal = UIViewPropertyAnimator(duration: 0.12, curve: .easeInOut) { self.visuals.forEach { $0.container.alpha = 0 } }
@@ -339,7 +409,13 @@ enum TimelinePageTarget: Equatable {
         cancel(phase: "cancelled", reason: "timeline-touch-ended-without-terminal")
     }
 
+    private func finishVisualsForNewInput() {
+        guard settling, interaction == nil else { return }
+        cancel(phase: committed ? "completed" : "cancelled", reason: "new-input")
+    }
+
     func select(from followed: Bool, target: TimelinePageTarget, session: SiteSession, commit: () -> Void) {
+        finishVisualsForNewInput()
         guard !isInteracting else { return }
         let direction: Double
         switch target {
@@ -366,6 +442,8 @@ enum TimelinePageTarget: Equatable {
         #endif
         let token = flightID
         flightID = nil
+        waitingPreview = nil
+        settlingTouch?.remove(); settlingTouch = nil
         settlementDeadline?.cancel(); settlementDeadline = nil
         boundary?.cancel(); boundary = nil
         animator?.stopAnimation(true); animator = nil
@@ -401,7 +479,7 @@ private struct TimelinePageAnchor: UIViewControllerRepresentable {
     }
     func updateUIViewController(_ controller: TimelineMotionProbe, context: Context) {
         controller.motion = motion
-        motion.register(model: model, followed: followed)
+        motion.register(model: model, followed: followed, anchor: controller)
     }
 }
 extension EnvironmentValues { @Entry var timelinePageMotion: TimelinePageMotion? = nil }

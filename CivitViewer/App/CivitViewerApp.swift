@@ -164,9 +164,20 @@ struct RootView: View {
         .onChange(of: orientation.message) { _, message in
             if let message { session.message = message; Task { await LocalDiagnosticsStore.shared.record(area: .restore, code: .contextChanged) } }
         }
-        .onChange(of: session.collectionRevision) { _, _ in offline.requestSync(session: session) }
-        .onChange(of: session.savedMembershipUpdate) { _, update in
-            if let update { offline.accept(update); offline.requestSync(session: session) }
+        .onReceive(session.offlineCollectionChanges) { change in
+            switch change {
+            case .confirmed(let update):
+                offline.accept(update)
+            case .batchConfirmed(let update, let restoreLocalCopy):
+                offline.stageBatchMembership(update, restoreLocalCopy: restoreLocalCopy)
+            case .batchInvalidated:
+                offline.discardBatchMembership()
+            case .batchFinished:
+                offline.commitBatchMembership()
+                offline.requestSync(session: session, reconcile: true)
+            case .reconcile:
+                offline.requestSync(session: session, reconcile: true)
+            }
         }
         .existingFeedbackToast(session.message, global: true, scope: session.feedIdentity, onShown: { message in
             if session.message == message { session.message = nil }

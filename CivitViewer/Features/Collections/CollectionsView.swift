@@ -1223,6 +1223,9 @@ private struct CollectionWorksView<FolderControl: View>: View {
                          horizontalInset: AppTheme.spacing,
                          favoriteSelection: favoriteBatch.works,
                          beginSelection: canSelectWorks && current ? { favoriteBatch.begin(selecting: $0.id) } : nil,
+                         onUserScroll: pendingLocalOpen == nil ? nil : {
+                             if pendingLocalOpen?.kind == kind { pendingLocalOpen = nil }
+                         },
                          open: { item in
             if favoriteBatch.works != nil { favoriteBatch.toggle(item.id) }
             else { openWork(item, kind: kind) }
@@ -1322,7 +1325,9 @@ private struct CollectionWorksView<FolderControl: View>: View {
     private func waitForLocalOpen(_ pending: LocalOpen) async {
         // Keep the latest change if a download publishes while the file queue is busy.
         let (updates, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        let records = offline.$records.sink { _ in _ = continuation.yield(()) }
+        let records = offline.$records.map { _ in () }.merge(with: offline.$collectionRequestIDs
+            .map { $0.contains(pending.itemID) }.removeDuplicates().map { _ in () })
+            .sink { _ in _ = continuation.yield(()) }
         defer {
             records.cancel()
             continuation.finish()
@@ -1330,6 +1335,10 @@ private struct CollectionWorksView<FolderControl: View>: View {
         }
         for await _ in updates {
             guard !Task.isCancelled, ownsLocalOpen(pending) else { return }
+            // Check the file once more after a terminal signal. A transfer can
+            // finish while an earlier verification is suspended on the file queue.
+            let finalCheck = pendingLocalOpen?.requestedDownload == true &&
+                !offline.collectionRequestIDs.contains(pending.itemID)
             let verifiedURL = await offline.verifiedCollectionMediaURL(pending.itemID, owner: pending.owner)
             guard !Task.isCancelled, ownsLocalOpen(pending) else { return }
             let displayed = displayedWorks(for: pending.kind)
@@ -1346,9 +1355,10 @@ private struct CollectionWorksView<FolderControl: View>: View {
                     return
                 }
             }
+            if finalCheck { return }
             if pendingLocalOpen?.requestedDownload == false {
                 pendingLocalOpen?.requestedDownload = true
-                offline.requestCollectionItem(pending.itemID, session: session)
+                guard offline.requestCollectionItem(pending.itemID, session: session) else { return }
             }
         }
     }
